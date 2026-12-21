@@ -18,7 +18,7 @@
         game.GameId / game.PlaceId on load so you can copy the value.
 ]]
 
-local VERSION = "1.0.0"
+local VERSION = "1.1.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -51,7 +51,7 @@ local CFG = {
         Unload = Enum.KeyCode.Delete,
     },
 
-    Start = { ESP = true, Aim = false, Silent = false, Speed = false, AntiAim = false, Third = false, Menu = true },
+    Start = { ESP = true, Aim = false, Silent = false, Speed = false, AntiAim = false, Third = false, Skin = false, Menu = true },
 
     ESP = {
         TeamCheck = true,      -- if Player.Team is nil (free-for-all) everyone counts as enemy
@@ -100,6 +100,12 @@ local CFG = {
     Third = {
         Distance = 12,         -- studs the camera is pulled back behind your eye
         ShowBody = true,       -- forces your character parts visible (first-person games hide them)
+    },
+
+    Skin = {                   -- purely local recolour / re-material; other players see nothing
+        Color = "Purple",      -- Red, Blue, Gold, Purple, Green, White, Rainbow
+        Material = "ForceField", -- Neon, ForceField, Glass, Metal, SmoothPlastic, Plastic
+        Target = "Both",       -- Tool (Tool in your character), Viewmodel (models under the camera), Both
     },
 }
 
@@ -157,6 +163,7 @@ local State = {
     Speed = CFG.Start.Speed,
     AntiAim = CFG.Start.AntiAim,
     Third = CFG.Start.Third,
+    Skin = CFG.Start.Skin,
 }
 local conns = {}
 local unloaded = false
@@ -546,6 +553,80 @@ local silentAvailable = H ~= nil
 -- Per-frame camera work: aim assist, silent-aim target, third-person pull-back.
 -- Bound at the last render priority so the game's own camera code has already run.
 -- ============================================================================
+-- Skin changer: recolours / re-materials your equipped Tool and any viewmodel under
+-- the camera. Visual only, on your screen only. Originals are stored and restored.
+-- Whether KILLSTREAK keeps its first-person weapon under the camera is UNKNOWN; if
+-- nothing changes, inspect Workspace.CurrentCamera in Dex Explorer and tell me the names.
+local SKIN_COLORS = {
+    Red = Color3.fromRGB(255, 40, 40),
+    Blue = Color3.fromRGB(40, 120, 255),
+    Gold = Color3.fromRGB(255, 200, 40),
+    Purple = Color3.fromRGB(160, 70, 255),
+    Green = Color3.fromRGB(40, 220, 100),
+    White = Color3.fromRGB(245, 245, 245),
+}
+local skinOriginal = setmetatable({}, { __mode = "k" }) -- [BasePart] = { Color, Material, Reflectance }
+local skinList = {}
+local skinTimer = 0
+
+local function collectSkinParts()
+    local list = {}
+    local function addFrom(root)
+        for _, d in ipairs(root:GetDescendants()) do
+            if d:IsA("BasePart") then
+                list[#list + 1] = d
+            end
+        end
+    end
+    local target = CFG.Skin.Target
+    local char = LocalPlayer.Character
+    if char and target ~= "Viewmodel" then
+        for _, child in ipairs(char:GetChildren()) do
+            if child:IsA("Tool") then
+                addFrom(child)
+            end
+        end
+    end
+    local cam = Workspace.CurrentCamera
+    if cam and target ~= "Tool" then
+        for _, child in ipairs(cam:GetChildren()) do
+            if child:IsA("Model") and not child:FindFirstChildOfClass("Humanoid") then
+                addFrom(child)
+            end
+        end
+    end
+    return list
+end
+
+local function restoreSkin()
+    for part, o in pairs(skinOriginal) do
+        if part.Parent then
+            part.Color, part.Material, part.Reflectance = o.Color, o.Material, o.Reflectance
+        end
+        skinOriginal[part] = nil
+    end
+    skinList = {}
+end
+
+local function updateSkin(dt)
+    skinTimer = skinTimer - dt
+    if skinTimer <= 0 then
+        skinTimer = 0.25
+        skinList = collectSkinParts()
+    end
+    local color = SKIN_COLORS[CFG.Skin.Color] or Color3.fromHSV((os.clock() * 0.3) % 1, 1, 1)
+    local material = Enum.Material[CFG.Skin.Material] or Enum.Material.Neon
+    for _, part in ipairs(skinList) do
+        if part.Parent then
+            if not skinOriginal[part] then
+                skinOriginal[part] = { Color = part.Color, Material = part.Material, Reflectance = part.Reflectance }
+            end
+            part.Color = color
+            part.Material = material
+        end
+    end
+end
+
 local appliedPull = 0
 local bodyTimer = 0
 local UNDO_BIND = "AeroKSUndoPull"
@@ -625,6 +706,10 @@ local function frameUpdate(dt)
                 end
             end
         end
+    end
+
+    if State.Skin then
+        updateSkin(dt)
     end
 end
 
@@ -722,6 +807,9 @@ local function toggle(name)
     if name == "AntiAim" and not State.AntiAim then
         aaRestore()
     end
+    if name == "Skin" and not State.Skin then
+        restoreSkin()
+    end
     print(("[Aero] %s: %s"):format(name, State[name] and "ON" or "OFF"))
     refreshMenu()
 end
@@ -732,19 +820,41 @@ end
 -- hotkeys always agree; refreshMenu() re-reads everything after any change.
 -- ============================================================================
 local COLORS = {
-    bg = Color3.fromRGB(24, 24, 28),
-    row = Color3.fromRGB(40, 40, 48),
-    on = Color3.fromRGB(52, 150, 84),
-    off = Color3.fromRGB(70, 70, 80),
-    text = Color3.new(1, 1, 1),
-    accent = Color3.fromRGB(90, 140, 255),
+    bg = Color3.fromRGB(16, 16, 22),
+    row = Color3.fromRGB(32, 32, 44),
+    on = Color3.fromRGB(70, 200, 130),
+    off = Color3.fromRGB(70, 70, 88),
+    text = Color3.fromRGB(235, 235, 245),
+    sub = Color3.fromRGB(150, 150, 172),
+    accent = Color3.fromRGB(130, 100, 255),
+    accent2 = Color3.fromRGB(80, 170, 255),
+    danger = Color3.fromRGB(200, 70, 80),
 }
-local ROW = 36
+local ROW = 38
 
 local function rounded(obj, radius)
     local c = Instance.new("UICorner")
     c.CornerRadius = UDim.new(0, radius)
     c.Parent = obj
+end
+
+local function gradient(obj, c1, c2, rotation)
+    local g = Instance.new("UIGradient")
+    g.Color = ColorSequence.new(c1, c2)
+    g.Rotation = rotation or 0
+    g.Parent = obj
+end
+
+local function newLabel(parent, text, size, color, font, alignX)
+    local l = Instance.new("TextLabel")
+    l.BackgroundTransparency = 1
+    l.Text = text
+    l.TextSize = size
+    l.TextColor3 = color
+    l.Font = font or Enum.Font.GothamMedium
+    l.TextXAlignment = alignX or Enum.TextXAlignment.Left
+    l.Parent = parent
+    return l
 end
 
 local function buildMenu()
@@ -767,8 +877,8 @@ local function buildMenu()
     local cc = Instance.new("UICorner")
     cc.CornerRadius = UDim.new(1, 0)
     cc.Parent = circle
-    local cs = makeStroke(circle, Color3.new(1, 1, 1), 2)
-    cs.Transparency = 0.2
+    local cs = makeStroke(circle, COLORS.accent2, 2)
+    cs.Transparency = 0.15
     hud.circle = circle
 
     -- On-screen hold-to-aim button (phone, Trigger = Hold).
@@ -778,12 +888,13 @@ local function buildMenu()
     hold.Size = UDim2.fromOffset(72, 72)
     hold.BackgroundColor3 = COLORS.accent
     hold.TextColor3 = COLORS.text
-    hold.Font = Enum.Font.SourceSansBold
-    hold.TextSize = 20
+    hold.Font = Enum.Font.GothamBold
+    hold.TextSize = 18
     hold.Text = "AIM"
     hold.Visible = false
     hold.Parent = gui
     rounded(hold, 36)
+    gradient(hold, COLORS.accent, COLORS.accent2, 45)
     track(hold.MouseButton1Down:Connect(function() aimBtnHeld = true end))
     track(hold.MouseButton1Up:Connect(function() aimBtnHeld = false end))
     track(hold.MouseLeave:Connect(function() aimBtnHeld = false end))
@@ -798,12 +909,14 @@ local function buildMenu()
     local window = Instance.new("Frame")
     window.AnchorPoint = Vector2.new(0, 0.5)
     window.Position = UDim2.new(0, 62, 0.5, 0)
-    window.Size = UDim2.new(0, 290, 0.92, 0)
+    window.Size = UDim2.new(0, 320, 0.92, 0)
     window.BackgroundColor3 = COLORS.bg
     window.BorderSizePixel = 0
     window.Visible = CFG.Start.Menu
     window.Parent = gui
-    rounded(window, 8)
+    rounded(window, 12)
+    local ws = makeStroke(window, COLORS.accent, 1.5)
+    ws.Transparency = 0.35
     hud.window = window
 
     -- A modal button frees the cursor while the menu is open on PC games that lock the mouse.
@@ -814,27 +927,34 @@ local function buildMenu()
     modal.Modal = true
     modal.Parent = window
 
-    local title = Instance.new("TextLabel")
-    title.Size = UDim2.new(1, -44, 0, 32)
-    title.BackgroundTransparency = 1
-    title.Text = "  Aero  v" .. VERSION
-    title.TextXAlignment = Enum.TextXAlignment.Left
-    title.TextColor3 = COLORS.text
-    title.Font = Enum.Font.SourceSansBold
-    title.TextSize = 17
-    title.Parent = window
+    -- Header.
+    local header = Instance.new("Frame")
+    header.Size = UDim2.new(1, 0, 0, 42)
+    header.BackgroundColor3 = COLORS.accent
+    header.BorderSizePixel = 0
+    header.Parent = window
+    rounded(header, 12)
+    gradient(header, COLORS.accent, COLORS.accent2, 0)
+    local title = newLabel(header, "AERO", 20, Color3.new(1, 1, 1), Enum.Font.GothamBold)
+    title.Position = UDim2.fromOffset(14, 0)
+    title.Size = UDim2.new(1, -70, 1, 0)
+    local ver = newLabel(header, "v" .. VERSION, 12, Color3.fromRGB(225, 225, 255), Enum.Font.Gotham, Enum.TextXAlignment.Right)
+    ver.Position = UDim2.new(0, 0, 0, 0)
+    ver.Size = UDim2.new(1, -52, 1, 0)
 
     local closeBtn = Instance.new("TextButton")
-    closeBtn.Size = UDim2.fromOffset(32, 28)
-    closeBtn.Position = UDim2.new(1, -36, 0, 2)
-    closeBtn.BackgroundColor3 = COLORS.row
+    closeBtn.AnchorPoint = Vector2.new(1, 0.5)
+    closeBtn.Position = UDim2.new(1, -8, 0.5, 0)
+    closeBtn.Size = UDim2.fromOffset(30, 30)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+    closeBtn.BackgroundTransparency = 0.7
     closeBtn.BorderSizePixel = 0
     closeBtn.Text = "X"
-    closeBtn.TextColor3 = COLORS.text
-    closeBtn.Font = Enum.Font.SourceSansBold
-    closeBtn.TextSize = 16
-    closeBtn.Parent = window
-    rounded(closeBtn, 6)
+    closeBtn.TextColor3 = Color3.new(1, 1, 1)
+    closeBtn.Font = Enum.Font.GothamBold
+    closeBtn.TextSize = 14
+    closeBtn.Parent = header
+    rounded(closeBtn, 8)
     track(closeBtn.MouseButton1Click:Connect(function() window.Visible = false end))
 
     -- Floating button that opens / closes the window (the only menu key on a phone).
@@ -843,67 +963,136 @@ local function buildMenu()
     fab.Position = UDim2.new(0, 8, 0.5, 0)
     fab.Size = UDim2.fromOffset(46, 46)
     fab.BackgroundColor3 = COLORS.accent
-    fab.TextColor3 = COLORS.text
-    fab.Font = Enum.Font.SourceSansBold
-    fab.TextSize = 14
+    fab.TextColor3 = Color3.new(1, 1, 1)
+    fab.Font = Enum.Font.GothamBold
+    fab.TextSize = 13
     fab.Text = "AERO"
     fab.Parent = gui
     rounded(fab, 23)
+    gradient(fab, COLORS.accent, COLORS.accent2, 45)
+    makeStroke(fab, Color3.new(1, 1, 1), 1.5).Transparency = 0.5
     track(fab.MouseButton1Click:Connect(function() window.Visible = not window.Visible end))
 
-    local body = Instance.new("ScrollingFrame")
-    body.Position = UDim2.fromOffset(0, 34)
-    body.Size = UDim2.new(1, 0, 1, -34)
-    body.BackgroundTransparency = 1
-    body.BorderSizePixel = 0
-    body.ScrollBarThickness = 5
-    body.CanvasSize = UDim2.new()
-    body.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    body.Parent = window
+    -- Tabs.
+    local tabNames = { "ESP", "Aim", "Move", "Visual", "Misc" }
+    local tabBar = Instance.new("Frame")
+    tabBar.Position = UDim2.fromOffset(8, 48)
+    tabBar.Size = UDim2.new(1, -16, 0, 32)
+    tabBar.BackgroundTransparency = 1
+    tabBar.Parent = window
+    local tabLayout = Instance.new("UIListLayout")
+    tabLayout.FillDirection = Enum.FillDirection.Horizontal
+    tabLayout.Padding = UDim.new(0, 4)
+    tabLayout.SortOrder = Enum.SortOrder.LayoutOrder
+    tabLayout.Parent = tabBar
 
-    local layout = Instance.new("UIListLayout")
-    layout.Padding = UDim.new(0, 5)
-    layout.SortOrder = Enum.SortOrder.LayoutOrder
-    layout.Parent = body
-    local pad = Instance.new("UIPadding")
-    pad.PaddingLeft = UDim.new(0, 6)
-    pad.PaddingRight = UDim.new(0, 10)
-    pad.PaddingTop = UDim.new(0, 4)
-    pad.PaddingBottom = UDim.new(0, 8)
-    pad.Parent = body
+    local pages, tabBtns = {}, {}
+    local function selectTab(name)
+        for n, p in pairs(pages) do
+            p.Visible = (n == name)
+        end
+        for n, b in pairs(tabBtns) do
+            b.BackgroundColor3 = (n == name) and COLORS.accent or COLORS.row
+            b.TextColor3 = (n == name) and Color3.new(1, 1, 1) or COLORS.sub
+        end
+    end
+
+    for i, name in ipairs(tabNames) do
+        local b = Instance.new("TextButton")
+        b.LayoutOrder = i
+        b.Size = UDim2.new(1 / #tabNames, -4, 1, 0)
+        b.BackgroundColor3 = COLORS.row
+        b.BorderSizePixel = 0
+        b.Text = name
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 13
+        b.TextColor3 = COLORS.sub
+        b.AutoButtonColor = false
+        b.Parent = tabBar
+        rounded(b, 8)
+        tabBtns[name] = b
+        track(b.MouseButton1Click:Connect(function() selectTab(name) end))
+
+        local page = Instance.new("ScrollingFrame")
+        page.Position = UDim2.fromOffset(0, 86)
+        page.Size = UDim2.new(1, 0, 1, -86)
+        page.BackgroundTransparency = 1
+        page.BorderSizePixel = 0
+        page.ScrollBarThickness = 4
+        page.ScrollBarImageColor3 = COLORS.accent
+        page.CanvasSize = UDim2.new()
+        page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        page.Visible = false
+        page.Parent = window
+        local layout = Instance.new("UIListLayout")
+        layout.Padding = UDim.new(0, 6)
+        layout.SortOrder = Enum.SortOrder.LayoutOrder
+        layout.Parent = page
+        local pad = Instance.new("UIPadding")
+        pad.PaddingLeft = UDim.new(0, 8)
+        pad.PaddingRight = UDim.new(0, 12)
+        pad.PaddingTop = UDim.new(0, 4)
+        pad.PaddingBottom = UDim.new(0, 10)
+        pad.Parent = page
+        pages[name] = page
+    end
+
+    local curPage
+    local function use(name)
+        curPage = pages[name]
+    end
 
     local refreshers = {}
 
-    local function styleRow(obj, height)
-        obj.Size = UDim2.new(1, 0, 0, height)
-        obj.BorderSizePixel = 0
-        obj.TextColor3 = COLORS.text
-        obj.Font = Enum.Font.SourceSans
-        obj.TextSize = 16
-        obj.Parent = body
-        rounded(obj, 6)
+    local function addHeader(text)
+        local l = newLabel(curPage, string.upper(text), 12, COLORS.accent2, Enum.Font.GothamBold)
+        l.Size = UDim2.new(1, 0, 0, 22)
     end
 
-    local function addHeader(text)
-        local l = Instance.new("TextLabel")
-        l.BackgroundTransparency = 1
-        l.Text = text
-        l.TextXAlignment = Enum.TextXAlignment.Left
-        l.TextColor3 = COLORS.accent
-        l.Font = Enum.Font.SourceSansBold
-        l.TextSize = 17
-        l.Size = UDim2.new(1, 0, 0, 24)
-        l.Parent = body
+    local function addNote(text)
+        local l = newLabel(curPage, text, 12, COLORS.sub, Enum.Font.Gotham)
+        l.Size = UDim2.new(1, 0, 0, 34)
+        l.TextWrapped = true
+        l.TextYAlignment = Enum.TextYAlignment.Top
+    end
+
+    local function rowButton()
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1, 0, 0, ROW)
+        btn.BackgroundColor3 = COLORS.row
+        btn.BorderSizePixel = 0
+        btn.AutoButtonColor = false
+        btn.Text = ""
+        btn.Parent = curPage
+        rounded(btn, 10)
+        return btn
     end
 
     local function addToggle(text, get, set)
-        local btn = Instance.new("TextButton")
-        btn.AutoButtonColor = false
-        styleRow(btn, ROW)
+        local btn = rowButton()
+        local label = newLabel(btn, text, 15, COLORS.text)
+        label.Position = UDim2.fromOffset(12, 0)
+        label.Size = UDim2.new(1, -70, 1, 0)
+
+        local pill = Instance.new("Frame")
+        pill.AnchorPoint = Vector2.new(1, 0.5)
+        pill.Position = UDim2.new(1, -10, 0.5, 0)
+        pill.Size = UDim2.fromOffset(44, 22)
+        pill.BorderSizePixel = 0
+        pill.Parent = btn
+        rounded(pill, 11)
+        local knob = Instance.new("Frame")
+        knob.AnchorPoint = Vector2.new(0, 0.5)
+        knob.Size = UDim2.fromOffset(16, 16)
+        knob.BackgroundColor3 = Color3.new(1, 1, 1)
+        knob.BorderSizePixel = 0
+        knob.Parent = pill
+        rounded(knob, 8)
+
         local function refresh()
             local on = get()
-            btn.Text = text .. ": " .. (on and "ON" or "OFF")
-            btn.BackgroundColor3 = on and COLORS.on or COLORS.off
+            pill.BackgroundColor3 = on and COLORS.on or COLORS.off
+            knob.Position = on and UDim2.new(1, -19, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
         end
         track(btn.MouseButton1Click:Connect(function()
             set(not get())
@@ -914,15 +1103,18 @@ local function buildMenu()
     end
 
     local function addCycle(text, options, get, set)
-        local btn = Instance.new("TextButton")
-        btn.AutoButtonColor = false
-        btn.BackgroundColor3 = COLORS.row
-        styleRow(btn, ROW)
+        local btn = rowButton()
+        local label = newLabel(btn, text, 15, COLORS.text)
+        label.Position = UDim2.fromOffset(12, 0)
+        label.Size = UDim2.new(0.5, -12, 1, 0)
+        local value = newLabel(btn, "", 15, COLORS.accent2, Enum.Font.GothamBold, Enum.TextXAlignment.Right)
+        value.Position = UDim2.new(0.5, 0, 0, 0)
+        value.Size = UDim2.new(0.5, -12, 1, 0)
         local function nameOf(v)
             return typeof(v) == "EnumItem" and v.Name or tostring(v)
         end
         local function refresh()
-            btn.Text = text .. ": " .. nameOf(get())
+            value.Text = nameOf(get()) .. "  >"
         end
         track(btn.MouseButton1Click:Connect(function()
             local idx = 0
@@ -941,17 +1133,12 @@ local function buildMenu()
         holder.BackgroundColor3 = COLORS.row
         holder.BorderSizePixel = 0
         holder.Size = UDim2.new(1, 0, 0, ROW)
-        holder.Parent = body
-        rounded(holder, 6)
+        holder.Parent = curPage
+        rounded(holder, 10)
 
-        local label = Instance.new("TextLabel")
-        label.BackgroundTransparency = 1
-        label.Position = UDim2.fromOffset(46, 0)
-        label.Size = UDim2.new(1, -92, 1, 0)
-        label.TextColor3 = COLORS.text
-        label.Font = Enum.Font.SourceSans
-        label.TextSize = 16
-        label.Parent = holder
+        local label = newLabel(holder, "", 15, COLORS.text, Enum.Font.GothamMedium, Enum.TextXAlignment.Center)
+        label.Position = UDim2.fromOffset(44, 0)
+        label.Size = UDim2.new(1, -88, 1, 0)
 
         local function refresh()
             label.Text = ("%s: %g"):format(text, get())
@@ -961,19 +1148,20 @@ local function buildMenu()
             set(math.floor(v / step + 0.5) * step)
             refresh()
         end
-        local function makeBtn(txt, xOffset, anchorX, delta)
+        local function makeBtn(txt, anchorX, delta)
             local b = Instance.new("TextButton")
-            b.AnchorPoint = Vector2.new(anchorX, 0)
-            b.Position = UDim2.new(anchorX, xOffset, 0, 0)
-            b.Size = UDim2.fromOffset(42, ROW)
+            b.AnchorPoint = Vector2.new(anchorX, 0.5)
+            b.Position = UDim2.new(anchorX, anchorX == 0 and 4 or -4, 0.5, 0)
+            b.Size = UDim2.fromOffset(36, ROW - 8)
             b.BackgroundColor3 = COLORS.off
             b.BorderSizePixel = 0
             b.Text = txt
             b.TextColor3 = COLORS.text
-            b.Font = Enum.Font.SourceSansBold
-            b.TextSize = 22
+            b.Font = Enum.Font.GothamBold
+            b.TextSize = 20
+            b.AutoButtonColor = false
             b.Parent = holder
-            rounded(b, 6)
+            rounded(b, 8)
             local token
             track(b.MouseButton1Down:Connect(function()
                 local mine = {}
@@ -990,8 +1178,8 @@ local function buildMenu()
             track(b.MouseButton1Up:Connect(function() token = nil end))
             track(b.MouseLeave:Connect(function() token = nil end))
         end
-        makeBtn("-", 0, 0, -1)
-        makeBtn("+", 0, 1, 1)
+        makeBtn("-", 0, -1)
+        makeBtn("+", 1, 1)
         refreshers[#refreshers + 1] = refresh
         refresh()
     end
@@ -1008,7 +1196,9 @@ local function buildMenu()
         end
     end
 
-    addHeader("ESP")
+    -- ESP tab
+    use("ESP")
+    addHeader("Wallhack")
     addToggle("ESP", function() return State.ESP end, stateToggle("ESP"))
     addToggle("Chams", function() return CFG.ESP.Chams end, espFlag("Chams"))
     addToggle("Box + health bar", function() return CFG.ESP.Box end, espFlag("Box"))
@@ -1017,7 +1207,9 @@ local function buildMenu()
     addToggle("Distance", function() return CFG.ESP.Distance end, espFlag("Distance"))
     addToggle("Team check", function() return CFG.ESP.TeamCheck end, function(v) CFG.ESP.TeamCheck = v end)
 
-    addHeader("Aim")
+    -- Aim tab
+    use("Aim")
+    addHeader("Aim assist")
     addToggle("Aim", function() return State.Aim end, stateToggle("Aim"))
     addCycle("Trigger", { "Auto", "Hold" }, function() return CFG.Aim.Trigger end, function(v) CFG.Aim.Trigger = v end)
     addToggle("Snap (instant lock)", function() return CFG.Aim.Snap end, function(v) CFG.Aim.Snap = v end)
@@ -1035,17 +1227,17 @@ local function buildMenu()
         addCycle("Method", hasMouseMoveRel and { "Camera", "Mouse" } or { "Camera" },
             function() return CFG.Aim.Method end, function(v) CFG.Aim.Method = v end)
     end
-
     addHeader("Silent aim" .. (silentAvailable and "" or " (no hooks)"))
     addToggle("Silent aim", function() return State.Silent end, stateToggle("Silent"))
     addStepper("Hit chance (%)", 0, 100, 5, function() return CFG.Silent.HitChance end, function(v) CFG.Silent.HitChance = v end)
     addToggle("Log remotes (console)", function() return CFG.Silent.LogRemotes end, function(v) CFG.Silent.LogRemotes = v end)
 
-    addHeader("Movement")
+    -- Move tab
+    use("Move")
+    addHeader("Speed")
     addToggle("Speed", function() return State.Speed end, stateToggle("Speed"))
     addCycle("Speed mode", { "WalkSpeed", "CFrame" }, function() return CFG.Move.Mode end, function(v) CFG.Move.Mode = v end)
     addStepper("Speed value", 16, 150, 4, function() return CFG.Move.Value end, function(v) CFG.Move.Value = v end)
-
     addHeader("Anti-aim")
     addToggle("Anti-aim", function() return State.AntiAim end, stateToggle("AntiAim"))
     addCycle("Mode", { "Spin", "Jitter", "Random", "Backward", "Sideways" },
@@ -1053,17 +1245,32 @@ local function buildMenu()
     addStepper("Spin speed (deg/s)", 60, 1800, 60, function() return CFG.AntiAim.SpinSpeed end, function(v) CFG.AntiAim.SpinSpeed = v end)
     addStepper("Jitter angle (deg)", 15, 180, 15, function() return CFG.AntiAim.JitterAngle end, function(v) CFG.AntiAim.JitterAngle = v end)
 
+    -- Visual tab
+    use("Visual")
     addHeader("Camera")
     addToggle("Third person", function() return State.Third end, stateToggle("Third"))
-    addStepper("Distance (studs)", 2, 60, 2, function() return CFG.Third.Distance end, function(v) CFG.Third.Distance = v end)
+    addStepper("Distance (studs)", 2, 120, 2, function() return CFG.Third.Distance end, function(v) CFG.Third.Distance = v end)
     addToggle("Show my body", function() return CFG.Third.ShowBody end, function(v) CFG.Third.ShowBody = v end)
+    addHeader("Skin changer (local)")
+    addToggle("Skin", function() return State.Skin end, stateToggle("Skin"))
+    addCycle("Color", { "Red", "Blue", "Gold", "Purple", "Green", "White", "Rainbow" },
+        function() return CFG.Skin.Color end, function(v) CFG.Skin.Color = v end)
+    addCycle("Material", { "Neon", "ForceField", "Glass", "Metal", "SmoothPlastic", "Plastic" },
+        function() return CFG.Skin.Material end, function(v) CFG.Skin.Material = v end)
+    addCycle("Apply to", { "Both", "Tool", "Viewmodel" }, function() return CFG.Skin.Target end, function(v) CFG.Skin.Target = v end)
+    addNote("Visual only: recolours your own weapon on your screen. Other players see nothing.")
 
+    -- Misc tab
+    use("Misc")
     addHeader("Script")
-    local unloadBtn = Instance.new("TextButton")
-    unloadBtn.Text = "Unload"
-    unloadBtn.BackgroundColor3 = Color3.fromRGB(150, 56, 56)
-    styleRow(unloadBtn, ROW)
+    local unloadBtn = rowButton()
+    unloadBtn.BackgroundColor3 = COLORS.danger
+    local ul = newLabel(unloadBtn, "Unload script", 15, Color3.new(1, 1, 1), Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+    ul.Size = UDim2.fromScale(1, 1)
     track(unloadBtn.MouseButton1Click:Connect(function() Unload() end))
+    addNote("PC hotkeys: RightShift menu, F1 ESP, F2 aim, F3 anti-aim, F4 silent, F6 speed, F7 third person, Delete unload.")
+
+    selectTab("ESP")
 
     refreshMenu = function()
         for _, r in ipairs(refreshers) do r() end
@@ -1113,7 +1320,8 @@ end))
 Unload = function()
     if unloaded then return end
     unloaded = true
-    State.ESP, State.Aim, State.Silent, State.Speed, State.AntiAim, State.Third = false, false, false, false, false, false
+    State.ESP, State.Aim, State.Silent, State.Speed, State.AntiAim, State.Third, State.Skin =
+        false, false, false, false, false, false, false
     silentTarget = nil
 
     if H and H.impl == hookImpl then
@@ -1125,6 +1333,7 @@ Unload = function()
     undoPull()
     aaRestore()
     restoreSpeed()
+    restoreSkin()
 
     for plr, e in pairs(entries) do
         destroyEntry(e)
