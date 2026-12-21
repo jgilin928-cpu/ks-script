@@ -2,7 +2,7 @@
     KILLSTREAK (Roblox) : ESP, aim assist, silent aim, speed, anti-aim, third-person camera.
     Single-file client script for a Luau executor. Built for phones (touch) and PC.
 
-    Open the menu with the round "AERO" button on the left edge (PC: RightShift too).
+    Open the menu with the round "AERO" button at the top (PC: RightShift too).
     PC hotkeys are listed in CFG.Hotkeys. Nothing here needs the Drawing library.
 
     Provenance of game-specific values:
@@ -18,7 +18,7 @@
         game.GameId / game.PlaceId on load so you can copy the value.
 ]]
 
-local VERSION = "1.3.0"
+local VERSION = "1.3.1"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -1173,8 +1173,8 @@ local function buildMenu()
 
     -- Floating button that opens / closes the window (the only menu key on a phone).
     local fab = Instance.new("TextButton")
-    fab.AnchorPoint = Vector2.new(0, 0.5)
-    fab.Position = UDim2.new(0, 8, 0.5, 0)
+    fab.AnchorPoint = Vector2.new(0.5, 0)
+    fab.Position = UDim2.new(0.68, 0, 0, 14) -- free spot between the avatar icon and the money bar
     fab.Size = UDim2.fromOffset(46, 46)
     fab.BackgroundColor3 = COLORS.accent
     fab.TextColor3 = Color3.new(1, 1, 1)
