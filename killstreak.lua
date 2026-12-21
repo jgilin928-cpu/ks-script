@@ -18,7 +18,7 @@
         game.GameId / game.PlaceId on load so you can copy the value.
 ]]
 
-local VERSION = "1.2.0"
+local VERSION = "1.3.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -62,6 +62,7 @@ local CFG = {
         Health = true,         -- reads Humanoid.Health; a custom health system would show wrong values
         Distance = true,
         Color = Color3.fromRGB(255, 60, 60),
+        NPCs = false,          -- also show non-player humanoids (shop cashiers, guards) in yellow
     },
 
     Aim = {
@@ -78,6 +79,7 @@ local CFG = {
         Speed = 14,            -- UNCALIBRATED. Higher = snappier when Snap is off
         Predict = 0,           -- seconds of target velocity added to the aim point; 0 = off
         ShowCircle = true,
+        NPCs = false,          -- also aim at non-player humanoids (e.g. a shop cashier)
     },
 
     Silent = {
@@ -106,6 +108,11 @@ local CFG = {
         Color = "Purple",      -- Red, Blue, Gold, Purple, Green, White, Rainbow
         Material = "ForceField", -- Neon, ForceField, Glass, Metal, SmoothPlastic, Plastic
         Target = "Both",       -- Tool (Tool in your character), Viewmodel (models under the camera), Both
+    },
+
+    NPC = {
+        Radius = 150,          -- studs around you searched for NPCs (refreshed twice a second)
+        ScanRadius = 80,       -- studs searched by the "Scan nearby" report
     },
 }
 
@@ -192,8 +199,7 @@ end
 -- ============================================================================
 -- Shared helpers
 -- ============================================================================
-local function getLive(plr)
-    local char = plr.Character
+local function getLiveChar(char)
     if not char then return nil end
     local hum = char:FindFirstChildOfClass("Humanoid") -- nil in games with custom characters: health is then unknown
     local root = char:FindFirstChild(CFG.Rig.Root) or char.PrimaryPart or char:FindFirstChild(CFG.Rig.Head)
@@ -207,11 +213,52 @@ local function getLive(plr)
     return char, hum, root
 end
 
+local function getLive(plr)
+    return getLiveChar(plr.Character)
+end
+
 local function isEnemy(plr, useTeam)
     if not useTeam then return true end
     local mine, theirs = LocalPlayer.Team, plr.Team
     if mine == nil or theirs == nil then return true end
     return mine ~= theirs
+end
+
+-- ============================================================================
+-- NPCs: Humanoid models that are not players (shop cashiers, guards). Found with
+-- one spatial query twice a second instead of scanning the whole workspace.
+-- ============================================================================
+local npcList = {}
+local npcTimer = 0
+local npcParams = OverlapParams.new()
+npcParams.FilterType = Enum.RaycastFilterType.Exclude
+npcParams.MaxParts = 1500
+
+local function refreshNPCs(center)
+    local ignore = { guiRoot }
+    if LocalPlayer.Character then
+        ignore[#ignore + 1] = LocalPlayer.Character
+    end
+    npcParams.FilterDescendantsInstances = ignore
+    local found, seen = {}, {}
+    for _, part in ipairs(Workspace:GetPartBoundsInRadius(center, CFG.NPC.Radius, npcParams)) do
+        local model = part:FindFirstAncestorOfClass("Model")
+        if model and not seen[model] then
+            seen[model] = true
+            if model:FindFirstChildOfClass("Humanoid") and not Players:GetPlayerFromCharacter(model) then
+                found[#found + 1] = model
+            end
+        end
+    end
+    npcList = found
+end
+
+local function npcTick(dt, center)
+    npcTimer = npcTimer - dt
+    if npcTimer <= 0 then
+        npcTimer = 0.5
+        refreshNPCs(center)
+    end
 end
 
 -- ============================================================================
@@ -227,9 +274,9 @@ local function makeStroke(parent, color, thickness)
     return s
 end
 
-local function createEntry(plr, char, root)
-    local e = { player = plr, char = char }
-    local color = CFG.ESP.Color
+local function createEntry(key, char, root, name)
+    local e = { key = key, char = char, name = name }
+    local color = key:IsA("Player") and CFG.ESP.Color or Color3.fromRGB(255, 210, 60)
 
     if CFG.ESP.Chams then
         local h = Instance.new("Highlight")
@@ -309,7 +356,7 @@ local function drawEntry(e, hum, dist)
     if e.label then
         local lines = {}
         if CFG.ESP.Name then
-            lines[#lines + 1] = e.player.DisplayName
+            lines[#lines + 1] = e.name
         end
         local info = {}
         if CFG.ESP.Health and hum then
@@ -335,6 +382,25 @@ local function drawEntry(e, hum, dist)
     end
 end
 
+local function showEntry(key, char, hum, root, cam, name)
+    local dist = (cam.CFrame.Position - root.Position).Magnitude
+    if dist > CFG.ESP.MaxDistance then
+        return false
+    end
+    local e = entries[key]
+    if e and e.char ~= char then
+        destroyEntry(e)
+        entries[key] = nil
+        e = nil
+    end
+    if not e then
+        e = createEntry(key, char, root, name)
+        entries[key] = e
+    end
+    drawEntry(e, hum, dist)
+    return true
+end
+
 local function updateESP()
     local cam = Workspace.CurrentCamera
     local seen = {}
@@ -343,31 +409,26 @@ local function updateESP()
         for _, plr in ipairs(Players:GetPlayers()) do
             if plr ~= LocalPlayer then
                 local char, hum, root = getLive(plr)
-                if char and isEnemy(plr, CFG.ESP.TeamCheck) then
-                    local dist = (cam.CFrame.Position - root.Position).Magnitude
-                    if dist <= CFG.ESP.MaxDistance then
-                        local e = entries[plr]
-                        if e and e.char ~= char then
-                            destroyEntry(e)
-                            entries[plr] = nil
-                            e = nil
-                        end
-                        if not e then
-                            e = createEntry(plr, char, root)
-                            entries[plr] = e
-                        end
-                        seen[plr] = true
-                        drawEntry(e, hum, dist)
-                    end
+                if char and isEnemy(plr, CFG.ESP.TeamCheck)
+                    and showEntry(plr, char, hum, root, cam, plr.DisplayName) then
+                    seen[plr] = true
+                end
+            end
+        end
+        if CFG.ESP.NPCs then
+            for _, model in ipairs(npcList) do
+                local char, hum, root = getLiveChar(model)
+                if char and showEntry(model, char, hum, root, cam, "[NPC] " .. model.Name) then
+                    seen[model] = true
                 end
             end
         end
     end
 
-    for plr, e in pairs(entries) do
-        if not seen[plr] then
+    for key, e in pairs(entries) do
+        if not seen[key] then
             destroyEntry(e)
-            entries[plr] = nil
+            entries[key] = nil
         end
     end
 end
@@ -420,26 +481,33 @@ end
 
 local function selectTarget(cam, eye, origin2d)
     local bestKey, bestPart, bestPos
+    local function consider(char, root)
+        local part = char:FindFirstChild(CFG.Aim.Part) or root
+        local dist = (part.Position - eye).Magnitude
+        if dist > CFG.Aim.MaxDistance then return end
+        local pos = part.Position + root.AssemblyLinearVelocity * CFG.Aim.Predict
+        local sp = cam:WorldToViewportPoint(pos)
+        if sp.Z <= 0 then return end
+        local px = (Vector2.new(sp.X, sp.Y) - origin2d).Magnitude
+        if px > CFG.Aim.FOVRadius then return end
+        local key = (CFG.Aim.Priority == "Crosshair") and px or dist
+        if (bestKey == nil or key < bestKey) and (not CFG.Aim.VisibleCheck or isVisible(eye, part, char)) then
+            bestKey, bestPart, bestPos = key, part, pos
+        end
+    end
     for _, plr in ipairs(Players:GetPlayers()) do
         if plr ~= LocalPlayer then
             local char, _, root = getLive(plr)
             if char and isEnemy(plr, CFG.Aim.TeamCheck) then
-                local part = char:FindFirstChild(CFG.Aim.Part) or root
-                local dist = (part.Position - eye).Magnitude
-                if dist <= CFG.Aim.MaxDistance then
-                    local pos = part.Position + root.AssemblyLinearVelocity * CFG.Aim.Predict
-                    local sp = cam:WorldToViewportPoint(pos)
-                    if sp.Z > 0 then
-                        local px = (Vector2.new(sp.X, sp.Y) - origin2d).Magnitude
-                        if px <= CFG.Aim.FOVRadius then
-                            local key = (CFG.Aim.Priority == "Crosshair") and px or dist
-                            if (bestKey == nil or key < bestKey)
-                                and (not CFG.Aim.VisibleCheck or isVisible(eye, part, char)) then
-                                bestKey, bestPart, bestPos = key, part, pos
-                            end
-                        end
-                    end
-                end
+                consider(char, root)
+            end
+        end
+    end
+    if CFG.Aim.NPCs then
+        for _, model in ipairs(npcList) do
+            local char, _, root = getLiveChar(model)
+            if char then
+                consider(char, root)
             end
         end
     end
@@ -690,6 +758,12 @@ local function frameUpdate(dt)
     lastEye = cam.CFrame.Position
     local origin = aimOrigin(cam)
 
+    if CFG.Aim.NPCs or CFG.ESP.NPCs then
+        npcTick(dt, lastEye)
+    elseif #npcList > 0 then
+        npcList = {}
+    end
+
     if hud.circle then
         hud.circle.Visible = State.Aim and CFG.Aim.ShowCircle
         hud.circle.Position = UDim2.fromOffset(origin.X, origin.Y)
@@ -853,6 +927,112 @@ end
 -- Every widget reads and writes CFG / State directly, so the menu and the
 -- hotkeys always agree; refreshMenu() re-reads everything after any change.
 -- ============================================================================
+-- ============================================================================
+-- Diagnostics: "Scan nearby" lists what is around you so game-specific features can
+-- be built from facts: prompts (E / hold), touch zones (circles), NPC humanoids, your
+-- tools, the camera's children (first-person models) and the RemoteEvents / Functions
+-- in ReplicatedStorage. The report is printed and, if the executor allows, copied.
+-- ============================================================================
+local function scanNearby()
+    local lines = {}
+    local function add(text) lines[#lines + 1] = text end
+    local cam = Workspace.CurrentCamera
+    local _, _, myRoot = getLive(LocalPlayer)
+    local center = myRoot and myRoot.Position or (cam and cam.CFrame.Position) or Vector3.zero
+    add(("[Aero scan] v%s GameId=%s PlaceId=%s"):format(VERSION, tostring(game.GameId), tostring(game.PlaceId)))
+    add("my position: " .. tostring(center))
+
+    local found = { PROMPT = {}, TOUCH = {}, NPC = {} }
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        local cls = d.ClassName
+        if cls == "ProximityPrompt" or cls == "TouchTransmitter" or cls == "Humanoid" then
+            local holder = d.Parent
+            local pos
+            if holder then
+                if holder:IsA("BasePart") then
+                    pos = holder.Position
+                elseif holder:IsA("Attachment") then
+                    pos = holder.WorldPosition
+                elseif holder:IsA("Model") then
+                    pos = holder:GetPivot().Position
+                end
+            end
+            if pos then
+                local dist = (pos - center).Magnitude
+                if dist <= CFG.NPC.ScanRadius then
+                    if cls == "ProximityPrompt" then
+                        local list = found.PROMPT
+                        list[#list + 1] = { dist, ("PROMPT %dm %s | action=%q object=%q hold=%s distance=%s"):format(
+                            math.floor(dist), d:GetFullName(), d.ActionText, d.ObjectText,
+                            tostring(d.HoldDuration), tostring(d.MaxActivationDistance)) }
+                    elseif cls == "TouchTransmitter" and holder:IsA("BasePart") then
+                        local list = found.TOUCH
+                        list[#list + 1] = { dist, ("TOUCH %dm %s | size=%s canCollide=%s"):format(
+                            math.floor(dist), holder:GetFullName(), tostring(holder.Size), tostring(holder.CanCollide)) }
+                    elseif cls == "Humanoid" and holder:IsA("Model")
+                        and not Players:GetPlayerFromCharacter(holder) and holder ~= LocalPlayer.Character then
+                        local list = found.NPC
+                        list[#list + 1] = { dist, ("NPC %dm %s | health=%s/%s"):format(
+                            math.floor(dist), holder:GetFullName(), tostring(d.Health), tostring(d.MaxHealth)) }
+                    end
+                end
+            end
+        end
+    end
+    for _, kind in ipairs({ "PROMPT", "TOUCH", "NPC" }) do
+        local list = found[kind]
+        table.sort(list, function(a, b) return a[1] < b[1] end)
+        add(("%s: %d within %d studs (nearest 20 shown)"):format(kind, #list, CFG.NPC.ScanRadius))
+        for i = 1, math.min(#list, 20) do
+            add("  " .. list[i][2])
+        end
+    end
+
+    local tools = {}
+    local backpack = LocalPlayer:FindFirstChildOfClass("Backpack")
+    if backpack then
+        for _, t in ipairs(backpack:GetChildren()) do
+            tools[#tools + 1] = t.Name .. "(" .. t.ClassName .. ")"
+        end
+    end
+    if LocalPlayer.Character then
+        for _, t in ipairs(LocalPlayer.Character:GetChildren()) do
+            if t:IsA("Tool") then
+                tools[#tools + 1] = t.Name .. "(equipped)"
+            end
+        end
+    end
+    add("tools: " .. table.concat(tools, ", "))
+
+    local camKids = {}
+    if cam then
+        for _, c in ipairs(cam:GetChildren()) do
+            camKids[#camKids + 1] = c.Name .. "(" .. c.ClassName .. ")"
+        end
+    end
+    add("camera children: " .. table.concat(camKids, ", "))
+
+    local remotes = {}
+    for _, d in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
+        if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+            remotes[#remotes + 1] = d.ClassName .. " " .. d:GetFullName()
+        end
+    end
+    add(("remotes in ReplicatedStorage: %d (first 60 shown)"):format(#remotes))
+    for i = 1, math.min(#remotes, 60) do
+        add("  " .. remotes[i])
+    end
+
+    for _, l in ipairs(lines) do
+        print(l)
+    end
+    if type(setclipboard) == "function" and pcall(setclipboard, table.concat(lines, "\n")) then
+        print("[Aero scan] report copied to the clipboard")
+    else
+        print("[Aero scan] no clipboard access: copy the lines above from the executor console")
+    end
+end
+
 local COLORS = {
     bg = Color3.fromRGB(16, 16, 22),
     row = Color3.fromRGB(32, 32, 44),
@@ -1218,6 +1398,19 @@ local function buildMenu()
         refresh()
     end
 
+    local function addAction(text, fn)
+        local btn = rowButton()
+        btn.BackgroundColor3 = COLORS.accent
+        local l = newLabel(btn, text, 15, Color3.new(1, 1, 1), Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+        l.Size = UDim2.fromScale(1, 1)
+        track(btn.MouseButton1Click:Connect(function()
+            local ok, err = pcall(fn)
+            if not ok then
+                warn(("[Aero] %s failed: %s"):format(text, tostring(err)))
+            end
+        end))
+    end
+
     local function stateToggle(name)
         return function(v)
             if State[name] ~= v then toggle(name) end
@@ -1240,6 +1433,7 @@ local function buildMenu()
     addToggle("Health text", function() return CFG.ESP.Health end, espFlag("Health"))
     addToggle("Distance", function() return CFG.ESP.Distance end, espFlag("Distance"))
     addToggle("Team check", function() return CFG.ESP.TeamCheck end, function(v) CFG.ESP.TeamCheck = v end)
+    addToggle("Show NPCs (cashiers)", function() return CFG.ESP.NPCs end, espFlag("NPCs"))
 
     -- Aim tab
     use("Aim")
@@ -1254,6 +1448,7 @@ local function buildMenu()
     addStepper("Lead (s)", 0, 0.5, 0.02, function() return CFG.Aim.Predict end, function(v) CFG.Aim.Predict = v end)
     addToggle("Visible check", function() return CFG.Aim.VisibleCheck end, function(v) CFG.Aim.VisibleCheck = v end)
     addToggle("Show circle", function() return CFG.Aim.ShowCircle end, function(v) CFG.Aim.ShowCircle = v end)
+    addToggle("Include NPCs", function() return CFG.Aim.NPCs end, function(v) CFG.Aim.NPCs = v end)
     addToggle("Team check", function() return CFG.Aim.TeamCheck end, function(v) CFG.Aim.TeamCheck = v end)
     if not isTouch then
         addCycle("Hold key", { Enum.UserInputType.MouseButton2, Enum.KeyCode.LeftAlt, Enum.KeyCode.E, Enum.KeyCode.Q },
@@ -1299,6 +1494,9 @@ local function buildMenu()
 
     -- Misc tab
     use("Misc")
+    addHeader("Diagnostics")
+    addAction("Scan nearby + copy report", scanNearby)
+    addNote("Stand next to the cashier, the box pallet or the shelf circle, tap, then paste the report into the chat.")
     addHeader("Script")
     local unloadBtn = rowButton()
     unloadBtn.BackgroundColor3 = COLORS.danger
