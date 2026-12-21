@@ -1,24 +1,32 @@
 --[[
-    KILLSTREAK (Roblox) : ESP, aim assist, silent aim, speed, anti-aim, third-person camera.
+    Aero Universal (Roblox): ESP, chams, aim assist, silent aim, trigger bot, speed, air
+    movement, anti-aim, third person, FOV, fullbright, skin changer, config.
     Single-file client script for a Luau executor. Built for phones (touch) and PC.
 
     Open the menu with the round "AERO" button at the top (PC: RightShift too).
     PC hotkeys are listed in CFG.Hotkeys. Nothing here needs the Drawing library.
 
-    Provenance of game-specific values:
-      * Rig names (HumanoidRootPart / Head) are the standard Roblox character layout.
-        NOT measured on KILLSTREAK. Without a Humanoid the script still runs, but
-        health is unknown and speed hacks do nothing.
-      * Team handling uses Player.Team. NOT measured on KILLSTREAK.
-      * Silent aim redirects workspace:Raycast / FindPartOnRay* calls made by the
-        game. Whether KILLSTREAK's weapons use those calls is UNKNOWN. If they send
-        the shot direction through a RemoteEvent instead, turn on "Log remotes",
-        shoot once, and the console shows which remote carries what.
-      * CFG.ExpectedGameId is unset (nil) until it is measured; the script prints
-        game.GameId / game.PlaceId on load so you can copy the value.
+    How it stays universal (and what is NOT known about any given game):
+      * The game name is read with MarketplaceService:GetProductInfo and mapped to a
+        preset (Shooter / TowerDefense / Generic). The keyword lists are a guess, not
+        measured data; Misc > Mode lets you force a preset. No PlaceIds are hard-coded.
+      * Rig names (HumanoidRootPart / Head) are the standard Roblox layout. Models with
+        another layout fall back to PrimaryPart / the first BasePart; without a
+        Humanoid, health is unknown.
+      * Teams: Player.Team, else the attributes "Team" / "TeamId" on the player or its
+        character (attribute names are a guess). If neither exists everyone is an enemy.
+      * Silent aim can redirect three channels: workspace raycasts, Camera
+        ScreenPointToRay / ViewportPointToRay, and Mouse.Hit / Mouse.Target. Which one a
+        given gun uses is UNKNOWN until measured: Aim > "Learn shots" counts which
+        channel moves when you fire and reports RemoteEvents that fire with a position.
+        Guns that send the aim point through a RemoteEvent are NOT redirected.
+      * Tower defense: mobs are found by Humanoid (map-wide) or by a folder you detect
+        with "Detect mob folder" (moving Models are measured, nothing is guessed).
+        Placing / upgrading towers needs the game's remotes and is NOT automated.
+      * CFG.ExpectedGameId is unset (nil); the script prints game.GameId / PlaceId.
 ]]
 
-local VERSION = "1.3.1"
+local VERSION = "1.5.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -38,7 +46,9 @@ local isTouch = UserInputService.TouchEnabled and not UserInputService.KeyboardE
 local CFG = {
     ExpectedGameId = nil, -- unset: fill with the measured game.GameId to enable the guard
 
-    Rig = { Root = "HumanoidRootPart", Head = "Head" }, -- standard layout, unverified on KILLSTREAK
+    Rig = { Root = "HumanoidRootPart", Head = "Head" }, -- standard layout; other models fall back to PrimaryPart
+
+    Game = { Mode = "Auto" }, -- "Auto" (preset from the game name), "Shooter", "TowerDefense", "Generic"
 
     Hotkeys = { -- PC only
         ESP = Enum.KeyCode.F1,
@@ -51,7 +61,8 @@ local CFG = {
         Unload = Enum.KeyCode.Delete,
     },
 
-    Start = { ESP = true, Aim = false, Silent = false, Speed = false, AntiAim = false, Third = false, Skin = false, Prompts = false, Menu = true },
+    Start = { ESP = true, Aim = false, Silent = false, Speed = false, AntiAim = false, Third = false, Skin = false, Prompts = false, Menu = true,
+        Trigger = false, Bhop = false, AirSpeed = false, AirJump = false, NoClip = false, EdgeJump = false, Fov = false, Aspect = false, Fullbright = false, ViewModel = false },
 
     ESP = {
         TeamCheck = true,      -- if Player.Team is nil (free-for-all) everyone counts as enemy
@@ -86,6 +97,9 @@ local CFG = {
         HitChance = 100,       -- percent of shots that get redirected
         OriginRadius = 25,     -- only rays that start this close to the camera count as "your shots"
         LogRemotes = false,    -- print the arguments of FireServer / InvokeServer calls made by the game
+        Raycast = true,        -- redirect workspace:Raycast / FindPartOnRay* (most hitscan guns)
+        ScreenRay = false,     -- redirect Camera:ScreenPointToRay / ViewportPointToRay (can also affect clicks)
+        MouseHit = false,      -- redirect Mouse.Hit / Mouse.Target (old-style guns); installs an __index hook
     },
 
     Move = {
@@ -113,7 +127,17 @@ local CFG = {
     NPC = {
         Radius = 150,          -- studs around you searched for NPCs (refreshed twice a second)
         ScanRadius = 80,       -- studs searched by the "Scan nearby" report
+        MapWide = false,       -- track every non-player Humanoid model in the workspace (tower-defense mobs)
+        Folder = "",           -- path below Workspace of a folder whose Model children are mobs (set by "Detect mob folder")
+        Max = 40,              -- at most this many NPCs are shown / targeted (the nearest ones)
     },
+
+    Trigger = { Radius = 14, Delay = 0.1 }, -- pixels around the aim origin; seconds between Tool:Activate() calls
+    Air = { Speed = 40 },      -- UNCALIBRATED horizontal studs/s while airborne
+    Fov = { Value = 100 },     -- camera field of view in degrees
+    Aspect = { Value = 0.75 }, -- vertical squash of the picture (1 = normal); can shift where shots go
+    Visual = { Brightness = 2 },
+    ViewModel = { X = 0, Y = 0, Z = 0 }, -- studs; moves models that live under the camera
 }
 
 -- ============================================================================
@@ -172,6 +196,16 @@ local State = {
     Third = CFG.Start.Third,
     Skin = CFG.Start.Skin,
     Prompts = CFG.Start.Prompts,
+    Trigger = CFG.Start.Trigger,
+    Bhop = CFG.Start.Bhop,
+    AirSpeed = CFG.Start.AirSpeed,
+    AirJump = CFG.Start.AirJump,
+    NoClip = CFG.Start.NoClip,
+    EdgeJump = CFG.Start.EdgeJump,
+    Fov = CFG.Start.Fov,
+    Aspect = CFG.Start.Aspect,
+    Fullbright = CFG.Start.Fullbright,
+    ViewModel = CFG.Start.ViewModel,
 }
 local conns = {}
 local unloaded = false
@@ -203,6 +237,7 @@ local function getLiveChar(char)
     if not char then return nil end
     local hum = char:FindFirstChildOfClass("Humanoid") -- nil in games with custom characters: health is then unknown
     local root = char:FindFirstChild(CFG.Rig.Root) or char.PrimaryPart or char:FindFirstChild(CFG.Rig.Head)
+        or char:FindFirstChildWhichIsA("BasePart")
     if not root or not root:IsA("BasePart") or (hum and hum.Health <= 0) then
         return nil
     end
@@ -217,16 +252,31 @@ local function getLive(plr)
     return getLiveChar(plr.Character)
 end
 
+-- Team of a player: Player.Team, else an attribute many custom team systems use.
+-- The attribute names are a guess; with neither present everyone counts as an enemy.
+local function teamOf(plr)
+    if plr.Team then
+        return plr.Team
+    end
+    local a = plr:GetAttribute("Team")
+    if a == nil then a = plr:GetAttribute("TeamId") end
+    if a == nil and plr.Character then
+        a = plr.Character:GetAttribute("Team")
+    end
+    return a
+end
+
 local function isEnemy(plr, useTeam)
     if not useTeam then return true end
-    local mine, theirs = LocalPlayer.Team, plr.Team
+    local mine, theirs = teamOf(LocalPlayer), teamOf(plr)
     if mine == nil or theirs == nil then return true end
     return mine ~= theirs
 end
 
 -- ============================================================================
--- NPCs: Humanoid models that are not players (shop cashiers, guards). Found with
--- one spatial query twice a second instead of scanning the whole workspace.
+-- NPCs: Humanoid models that are not players (cashiers, guards, tower-defense mobs).
+-- Three sources, refreshed twice a second: a spatial query around you (default), every
+-- Humanoid model in the map (MapWide, event driven), and a detected mob folder.
 -- ============================================================================
 local npcList = {}
 local npcTimer = 0
@@ -234,26 +284,112 @@ local npcParams = OverlapParams.new()
 npcParams.FilterType = Enum.RaycastFilterType.Exclude
 npcParams.MaxParts = 1500
 
-local function refreshNPCs(center)
-    local ignore = { guiRoot }
-    if LocalPlayer.Character then
-        ignore[#ignore + 1] = LocalPlayer.Character
+-- Map-wide mode: every Humanoid model in the workspace, kept current by events (one
+-- GetDescendants pass when it is switched on, then DescendantAdded / Removing).
+local mapSet = {}
+local mapConns = {}
+local mapWideOn = false
+
+local function mapAdd(d)
+    if d.ClassName == "Humanoid" then
+        local model = d.Parent
+        if model and model:IsA("Model") and not Players:GetPlayerFromCharacter(model) then
+            mapSet[model] = true
+        end
     end
-    npcParams.FilterDescendantsInstances = ignore
-    local found, seen = {}, {}
-    for _, part in ipairs(Workspace:GetPartBoundsInRadius(center, CFG.NPC.Radius, npcParams)) do
-        local model = part:FindFirstAncestorOfClass("Model")
-        if model and not seen[model] then
-            seen[model] = true
-            if model:FindFirstChildOfClass("Humanoid") and not Players:GetPlayerFromCharacter(model) then
-                found[#found + 1] = model
+end
+
+local function setMapWide(on)
+    if on == mapWideOn then return end
+    mapWideOn = on
+    for _, c in ipairs(mapConns) do
+        c:Disconnect()
+    end
+    table.clear(mapConns)
+    table.clear(mapSet)
+    if on then
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            mapAdd(d)
+        end
+        mapConns[1] = Workspace.DescendantAdded:Connect(safe("MapAdd", mapAdd))
+        mapConns[2] = Workspace.DescendantRemoving:Connect(function(d)
+            if d.ClassName == "Humanoid" and d.Parent then
+                mapSet[d.Parent] = nil
             end
+        end)
+    end
+end
+
+-- "Enemies" or "Map.Enemies": names below Workspace, one FindFirstChild per segment.
+local function resolvePath(path)
+    local cur = Workspace
+    for seg in string.gmatch(path, "[^%.]+") do
+        cur = cur:FindFirstChild(seg)
+        if not cur then return nil end
+    end
+    return cur
+end
+
+local function refreshNPCs(center)
+    local mine = LocalPlayer.Character
+    local found, seen = {}, {}
+    local function add(model)
+        if model ~= mine and not seen[model] then
+            seen[model] = true
+            found[#found + 1] = model
+        end
+    end
+
+    if CFG.NPC.MapWide then
+        for model in pairs(mapSet) do
+            if model.Parent and model:IsDescendantOf(Workspace) then
+                add(model)
+            else
+                mapSet[model] = nil
+            end
+        end
+    else
+        local ignore = { guiRoot }
+        if mine then
+            ignore[#ignore + 1] = mine
+        end
+        npcParams.FilterDescendantsInstances = ignore
+        for _, part in ipairs(Workspace:GetPartBoundsInRadius(center, CFG.NPC.Radius, npcParams)) do
+            local model = part:FindFirstAncestorOfClass("Model")
+            if model and not seen[model]
+                and model:FindFirstChildOfClass("Humanoid") and not Players:GetPlayerFromCharacter(model) then
+                add(model)
+            end
+        end
+    end
+
+    if CFG.NPC.Folder ~= "" then
+        local folder = resolvePath(CFG.NPC.Folder)
+        if folder then
+            for _, child in ipairs(folder:GetChildren()) do
+                if child:IsA("Model") and not Players:GetPlayerFromCharacter(child) then
+                    add(child)
+                end
+            end
+        end
+    end
+
+    if #found > CFG.NPC.Max then -- keep the nearest ones
+        local scored = {}
+        for i, model in ipairs(found) do
+            scored[i] = { model, (model:GetPivot().Position - center).Magnitude }
+        end
+        table.sort(scored, function(a, b) return a[2] < b[2] end)
+        found = {}
+        for i = 1, CFG.NPC.Max do
+            found[i] = scored[i][1]
         end
     end
     npcList = found
 end
 
 local function npcTick(dt, center)
+    setMapWide(CFG.NPC.MapWide)
     npcTimer = npcTimer - dt
     if npcTimer <= 0 then
         npcTimer = 0.5
@@ -479,7 +615,7 @@ local function aimOrigin(cam)
     return cam.ViewportSize / 2
 end
 
-local function selectTarget(cam, eye, origin2d)
+local function selectTarget(cam, eye, origin2d, radius)
     local bestKey, bestPart, bestPos
     local function consider(char, root)
         local part = char:FindFirstChild(CFG.Aim.Part) or root
@@ -489,7 +625,7 @@ local function selectTarget(cam, eye, origin2d)
         local sp = cam:WorldToViewportPoint(pos)
         if sp.Z <= 0 then return end
         local px = (Vector2.new(sp.X, sp.Y) - origin2d).Magnitude
-        if px > CFG.Aim.FOVRadius then return end
+        if px > (radius or CFG.Aim.FOVRadius) then return end
         local key = (CFG.Aim.Priority == "Crosshair") and px or dist
         if (bestKey == nil or key < bestKey) and (not CFG.Aim.VisibleCheck or isVisible(eye, part, char)) then
             bestKey, bestPart, bestPos = key, part, pos
@@ -529,6 +665,37 @@ local SILENT_METHODS = {
     FindPartOnRayWithIgnoreList = true,
     FindPartOnRayWithWhitelist = true,
 }
+local SCREEN_METHODS = {
+    ScreenPointToRay = true,
+    ViewportPointToRay = true,
+}
+
+-- Learn mode (see learnShots): counts which channels the game touches while you fire,
+-- first idle (3 s, no shooting) and then shooting (6 s).
+local learn = {
+    active = false, phase = "idle", found = nil,
+    idle = {}, shoot = {}, remIdle = {}, remShoot = {}, remArgs = {},
+    status = "Learn: hold a gun, tap 'Learn shots', follow the prompts.",
+}
+
+local function learnBump(channel)
+    if learn.active then
+        local t = learn.phase == "idle" and learn.idle or learn.shoot
+        t[channel] = (t[channel] or 0) + 1
+    end
+end
+
+local function learnRemote(remote, ...)
+    local t = learn.phase == "idle" and learn.remIdle or learn.remShoot
+    t[remote] = (t[remote] or 0) + 1
+    if not learn.remArgs[remote] then
+        local parts = {}
+        for i = 1, select("#", ...) do
+            parts[i] = typeof((select(i, ...)))
+        end
+        learn.remArgs[remote] = table.concat(parts, ",")
+    end
+end
 
 local function nearShooter(origin)
     local radius = CFG.Silent.OriginRadius + (State.Third and CFG.Third.Distance or 0)
@@ -565,31 +732,67 @@ local function logRemote(remote, method, ...)
     print(("[Aero] remote %s:%s(%s)"):format(remote.Name, method, table.concat(parts, ", ")))
 end
 
+local function rayOrigin(method, ...)
+    if method == "Raycast" then
+        local origin = ...
+        return typeof(origin) == "Vector3" and origin or nil
+    end
+    local ray = ...
+    return typeof(ray) == "Ray" and ray.Origin or nil
+end
+
 local function hookImpl(old, self, ...)
     local method = getnamecallmethod()
     if unloaded or inOwn then
         return old(self, ...)
     end
     if SILENT_METHODS[method] then
-        if State.Silent and silentTarget and self == Workspace and not isCaller()
-            and math.random(1, 100) <= CFG.Silent.HitChance then
-            local target = silentTarget.pos
-            if method == "Raycast" then
-                local origin, direction = ...
-                if typeof(origin) == "Vector3" and typeof(direction) == "Vector3"
-                    and direction.Magnitude > 0 and (target - origin).Magnitude > 0.001 and nearShooter(origin) then
-                    return old(self, origin, (target - origin).Unit * direction.Magnitude, select(3, ...))
+        if self == Workspace and not isCaller() then
+            if learn.active then
+                local o = rayOrigin(method, ...)
+                if o and nearShooter(o) then
+                    learnBump("Raycast")
                 end
-            else
-                local ray = ...
-                if typeof(ray) == "Ray" and (target - ray.Origin).Magnitude > 0.001 and nearShooter(ray.Origin) then
-                    local aimed = Ray.new(ray.Origin, (target - ray.Origin).Unit * ray.Direction.Magnitude)
-                    return old(self, aimed, select(2, ...))
+            end
+            if State.Silent and CFG.Silent.Raycast and silentTarget
+                and math.random(1, 100) <= CFG.Silent.HitChance then
+                local target = silentTarget.pos
+                if method == "Raycast" then
+                    local origin, direction = ...
+                    if typeof(origin) == "Vector3" and typeof(direction) == "Vector3"
+                        and direction.Magnitude > 0 and (target - origin).Magnitude > 0.001 and nearShooter(origin) then
+                        return old(self, origin, (target - origin).Unit * direction.Magnitude, select(3, ...))
+                    end
+                else
+                    local ray = ...
+                    if typeof(ray) == "Ray" and (target - ray.Origin).Magnitude > 0.001 and nearShooter(ray.Origin) then
+                        local aimed = Ray.new(ray.Origin, (target - ray.Origin).Unit * ray.Direction.Magnitude)
+                        return old(self, aimed, select(2, ...))
+                    end
                 end
             end
         end
-    elseif CFG.Silent.LogRemotes and (method == "FireServer" or method == "InvokeServer") and not isCaller() then
-        pcall(logRemote, self, method, ...)
+    elseif SCREEN_METHODS[method] then
+        if self == Workspace.CurrentCamera and not isCaller() then
+            learnBump("ScreenRay")
+            if State.Silent and CFG.Silent.ScreenRay and silentTarget
+                and math.random(1, 100) <= CFG.Silent.HitChance then
+                local ray = old(self, ...)
+                if typeof(ray) == "Ray" and (silentTarget.pos - ray.Origin).Magnitude > 0.001 then
+                    return Ray.new(ray.Origin, (silentTarget.pos - ray.Origin).Unit * ray.Direction.Magnitude)
+                end
+                return ray
+            end
+        end
+    elseif method == "FireServer" or method == "InvokeServer" then
+        if not isCaller() then
+            if learn.active then
+                pcall(learnRemote, self, ...)
+            end
+            if CFG.Silent.LogRemotes then
+                pcall(logRemote, self, method, ...)
+            end
+        end
     end
     return old(self, ...)
 end
@@ -618,13 +821,62 @@ if H then
 end
 local silentAvailable = H ~= nil
 
+-- Mouse.Hit / Mouse.Target channel. An __index hook sees every property read in the
+-- game, so it is installed only when asked for (menu toggle or Learn) and does nothing
+-- unless one of those is on.
+local function indexImpl(old, self, key)
+    if unloaded or inOwn then
+        return old(self, key)
+    end
+    local wantSilent = State.Silent and CFG.Silent.MouseHit and silentTarget
+    if wantSilent or learn.active then
+        if not isCaller() then
+            learnBump("MouseHit")
+            if wantSilent and math.random(1, 100) <= CFG.Silent.HitChance then
+                if key == "Hit" then
+                    return CFrame.new(silentTarget.pos)
+                end
+                return silentTarget.part
+            end
+        end
+    end
+    return old(self, key)
+end
+
+local indexTried = false
+local function ensureIndexHook()
+    if not hookOK then
+        return nil
+    end
+    local I = genv.AeroIndexHook
+    if not I then
+        I = {}
+        I.mouse = LocalPlayer:GetMouse()
+        local ok, old = pcall(hookmetamethod, game, "__index", wrapC(function(self, key)
+            local impl = I.impl
+            if impl and (key == "Hit" or key == "Target") and self == I.mouse then
+                return impl(I.old, self, key)
+            end
+            return I.old(self, key)
+        end))
+        if not ok then
+            warn("[Aero] could not hook __index: " .. tostring(old))
+            return nil
+        end
+        I.old = old
+        genv.AeroIndexHook = I
+    end
+    I.impl = indexImpl
+    return I
+end
+
 -- ============================================================================
 -- Per-frame camera work: aim assist, silent-aim target, third-person pull-back.
 -- Bound at the last render priority so the game's own camera code has already run.
 -- ============================================================================
 -- Skin changer: recolours / re-materials your equipped Tool and any viewmodel under
 -- the camera. Visual only, on your screen only. Originals are stored and restored.
--- Whether KILLSTREAK keeps its first-person weapon under the camera is UNKNOWN; if
+-- Whether a game keeps its first-person weapon under the camera is UNKNOWN; if
 -- nothing changes, inspect Workspace.CurrentCamera in Dex Explorer and tell me the names.
 local SKIN_COLORS = {
     Red = Color3.fromRGB(255, 40, 40),
@@ -727,11 +979,40 @@ track(ProximityPromptService.PromptShown:Connect(safe("Prompts", function(prompt
 end)))
 
 local appliedPull = 0
+local appliedAspect = nil
+local vmApplied = {} -- [Model] = CFrame offset applied this frame
 local bodyTimer = 0
+local lastShot = 0
+local fovOrig = nil
+
+-- Moves the first-person models under the camera. Undone at the start of the next
+-- frame (see undoPull) so the game's own updates never accumulate the offset.
+local function applyViewModel(cam)
+    local off = CFrame.new(CFG.ViewModel.X, CFG.ViewModel.Y, CFG.ViewModel.Z)
+    for _, m in ipairs(cam:GetChildren()) do
+        if m:IsA("Model") and not m:FindFirstChildOfClass("Humanoid") then
+            m:PivotTo(m:GetPivot() * off)
+            vmApplied[m] = off
+        end
+    end
+end
 local UNDO_BIND = "AeroKSUndoPull"
 local FRAME_BIND = "AeroKSFrame"
 
 local function undoPull()
+    if appliedAspect then
+        local cam = Workspace.CurrentCamera
+        if cam then
+            cam.CFrame = cam.CFrame * CFrame.new(0, 0, 0, 1, 0, 0, 0, 1 / appliedAspect, 0, 0, 0, 1)
+        end
+        appliedAspect = nil
+    end
+    for m, off in pairs(vmApplied) do
+        if m.Parent then
+            m:PivotTo(m:GetPivot() * off:Inverse())
+        end
+        vmApplied[m] = nil
+    end
     if appliedPull ~= 0 then
         local cam = Workspace.CurrentCamera
         if cam then
@@ -760,8 +1041,15 @@ local function frameUpdate(dt)
 
     if CFG.Aim.NPCs or CFG.ESP.NPCs then
         npcTick(dt, lastEye)
-    elseif #npcList > 0 then
-        npcList = {}
+    else
+        if #npcList > 0 then
+            npcList = {}
+        end
+        setMapWide(false)
+    end
+    if CFG.Silent.MouseHit and not indexTried then
+        indexTried = true
+        ensureIndexHook()
     end
 
     if hud.circle then
@@ -794,6 +1082,16 @@ local function frameUpdate(dt)
         end
     end
 
+    if State.Trigger and focused and os.clock() - lastShot >= CFG.Trigger.Delay and getLive(LocalPlayer) then
+        local tPart = selectTarget(cam, lastEye, origin, CFG.Trigger.Radius)
+        local char = LocalPlayer.Character
+        local tool = char and char:FindFirstChildOfClass("Tool")
+        if tPart and tool then
+            lastShot = os.clock()
+            tool:Activate()
+        end
+    end
+
     if State.Third then
         cam.CFrame = cam.CFrame * CFrame.new(0, 0, CFG.Third.Distance)
         appliedPull = CFG.Third.Distance
@@ -811,6 +1109,19 @@ local function frameUpdate(dt)
                 end
             end
         end
+    end
+
+    if State.Fov then
+        fovOrig = fovOrig or cam.FieldOfView
+        cam.FieldOfView = CFG.Fov.Value
+    end
+    if State.ViewModel then
+        applyViewModel(cam)
+    end
+    if State.Aspect then
+        local y = CFG.Aspect.Value
+        cam.CFrame = cam.CFrame * CFrame.new(0, 0, 0, 1, 0, 0, 0, y, 0, 0, 0, 1)
+        appliedAspect = y
     end
 
     if State.Skin then
@@ -899,6 +1210,112 @@ track(RunService.Heartbeat:Connect(safe("Movement", function(dt)
 end)))
 
 -- ============================================================================
+-- Jumping, air control, no-clip and lighting
+-- ============================================================================
+-- Edge jump looks for floor just ahead of you; a missing floor means a ledge.
+local function groundAhead(root, dir)
+    local ignore = { guiRoot }
+    if LocalPlayer.Character then
+        ignore[#ignore + 1] = LocalPlayer.Character
+    end
+    rayParams.FilterDescendantsInstances = ignore
+    inOwn = true
+    local ok, hit = pcall(function()
+        return Workspace:Raycast(root.Position + dir * 2.2, Vector3.new(0, -7, 0), rayParams)
+    end)
+    inOwn = false
+    return (not ok) or hit ~= nil
+end
+
+track(RunService.Heartbeat:Connect(safe("Movement2", function()
+    if not (State.Bhop or State.EdgeJump or State.AirSpeed) then return end
+    local _, hum, root = getLive(LocalPlayer)
+    if not (hum and root) then return end
+    local grounded = hum.FloorMaterial ~= Enum.Material.Air
+    local md = hum.MoveDirection
+    local moving = md.Magnitude > 0.1
+    if State.Bhop and moving and grounded then
+        hum:ChangeState(Enum.HumanoidStateType.Jumping)
+    elseif State.EdgeJump and moving and grounded and not groundAhead(root, md.Unit) then
+        hum:ChangeState(Enum.HumanoidStateType.Jumping)
+    end
+    if State.AirSpeed and moving and not grounded then
+        local v = root.AssemblyLinearVelocity
+        root.AssemblyLinearVelocity = Vector3.new(md.X * CFG.Air.Speed, v.Y, md.Z * CFG.Air.Speed)
+    end
+end)))
+
+-- Air jump: every jump request (keyboard space or the phone jump button) jumps again.
+track(UserInputService.JumpRequest:Connect(safe("AirJump", function()
+    if State.AirJump then
+        local _, hum = getLive(LocalPlayer)
+        if hum then
+            hum:ChangeState(Enum.HumanoidStateType.Jumping)
+        end
+    end
+end)))
+
+-- No-clip turns off CanCollide on your character's parts. Only parts that were
+-- colliding are touched, so restoring just sets them back to true.
+local noclipTouched = setmetatable({}, { __mode = "k" })
+local function restoreNoClip()
+    for part in pairs(noclipTouched) do
+        if part.Parent then
+            part.CanCollide = true
+        end
+        noclipTouched[part] = nil
+    end
+end
+track(RunService.Stepped:Connect(safe("NoClip", function()
+    if not State.NoClip then return end
+    local char = LocalPlayer.Character
+    if not char then return end
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("BasePart") and d.CanCollide then
+            noclipTouched[d] = true
+            d.CanCollide = false
+        end
+    end
+end)))
+
+-- Fullbright: brighter, shadowless, fog-free lighting on your screen; originals restored.
+local Lighting = game:GetService("Lighting")
+local lightingOriginal
+local visualTimer = 0
+local function restoreVisuals()
+    local o = lightingOriginal
+    if not o then return end
+    Lighting.Brightness, Lighting.Ambient, Lighting.OutdoorAmbient = o.Brightness, o.Ambient, o.OutdoorAmbient
+    Lighting.FogEnd, Lighting.GlobalShadows = o.FogEnd, o.GlobalShadows
+    if o.atmosphere and o.atmosphere.Parent then
+        o.atmosphere.Density = o.density
+    end
+    lightingOriginal = nil
+end
+track(RunService.Heartbeat:Connect(safe("Fullbright", function(dt)
+    if not State.Fullbright then return end
+    visualTimer = visualTimer - dt
+    if visualTimer > 0 then return end
+    visualTimer = 0.25
+    local atmosphere = Lighting:FindFirstChildOfClass("Atmosphere")
+    if not lightingOriginal then
+        lightingOriginal = {
+            Brightness = Lighting.Brightness, Ambient = Lighting.Ambient, OutdoorAmbient = Lighting.OutdoorAmbient,
+            FogEnd = Lighting.FogEnd, GlobalShadows = Lighting.GlobalShadows,
+            atmosphere = atmosphere, density = atmosphere and atmosphere.Density,
+        }
+    end
+    Lighting.Brightness = CFG.Visual.Brightness
+    Lighting.Ambient = Color3.fromRGB(200, 200, 200)
+    Lighting.OutdoorAmbient = Color3.fromRGB(200, 200, 200)
+    Lighting.FogEnd = 1e9
+    Lighting.GlobalShadows = false
+    if atmosphere then
+        atmosphere.Density = 0
+    end
+end)))
+
+-- ============================================================================
 -- Toggles
 -- ============================================================================
 local refreshMenu = function() end -- replaced once the menu exists
@@ -918,6 +1335,19 @@ local function toggle(name)
     if name == "Prompts" and not State.Prompts then
         restorePrompts()
     end
+    if name == "NoClip" and not State.NoClip then
+        restoreNoClip()
+    end
+    if name == "Fullbright" and not State.Fullbright then
+        restoreVisuals()
+    end
+    if name == "Fov" and not State.Fov and fovOrig then
+        local cam = Workspace.CurrentCamera
+        if cam then
+            cam.FieldOfView = fovOrig
+        end
+        fovOrig = nil
+    end
     print(("[Aero] %s: %s"):format(name, State[name] and "ON" or "OFF"))
     refreshMenu()
 end
@@ -927,6 +1357,266 @@ end
 -- Every widget reads and writes CFG / State directly, so the menu and the
 -- hotkeys always agree; refreshMenu() re-reads everything after any change.
 -- ============================================================================
+-- ============================================================================
+-- Config: saves / loads every number, boolean and string setting plus the on/off
+-- state of each feature to a JSON file (needs writefile / readfile in the executor).
+-- ============================================================================
+local HttpService = game:GetService("HttpService")
+local CONFIG_FILE = "AeroKS_config.json"
+
+local function saveConfig()
+    if type(writefile) ~= "function" then
+        warn("[Aero] this executor has no writefile")
+        return
+    end
+    local out = { CFG = {}, State = {} }
+    for section, tbl in pairs(CFG) do
+        if type(tbl) == "table" and section ~= "Hotkeys" and section ~= "Rig" then
+            local dst = {}
+            for k, v in pairs(tbl) do
+                local t = typeof(v)
+                if t == "number" or t == "boolean" or t == "string" then
+                    dst[k] = v
+                end
+            end
+            out.CFG[section] = dst
+        end
+    end
+    for k, v in pairs(State) do
+        out.State[k] = v
+    end
+    writefile(CONFIG_FILE, HttpService:JSONEncode(out))
+    print("[Aero] config saved to " .. CONFIG_FILE)
+end
+
+local function loadConfig()
+    if type(readfile) ~= "function" or type(isfile) ~= "function" or not isfile(CONFIG_FILE) then
+        warn("[Aero] no saved config (" .. CONFIG_FILE .. ")")
+        return
+    end
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(CONFIG_FILE)) end)
+    if not ok or type(data) ~= "table" then
+        warn("[Aero] the config file is unreadable")
+        return
+    end
+    for section, tbl in pairs(data.CFG or {}) do
+        local dst = CFG[section]
+        if type(dst) == "table" and type(tbl) == "table" then
+            for k, v in pairs(tbl) do
+                if dst[k] ~= nil and typeof(dst[k]) == typeof(v) then
+                    dst[k] = v
+                end
+            end
+        end
+    end
+    if isTouch and CFG.Aim.Method == "Mouse" then
+        CFG.Aim.Method = "Camera"
+    end
+    for name, on in pairs(data.State or {}) do
+        if State[name] ~= nil and type(on) == "boolean" and State[name] ~= on then
+            toggle(name)
+        end
+    end
+    flushESP()
+    refreshMenu()
+    print("[Aero] config loaded")
+end
+
+-- ============================================================================
+-- Game detection and presets. The name comes from MarketplaceService; the keyword
+-- lists are a guess, not measured data. Misc > Mode forces a preset.
+-- ============================================================================
+local MarketplaceService = game:GetService("MarketplaceService")
+local GameInfo = { Name = "(detecting...)", Kind = "Generic" }
+
+local SHOOTER_WORDS = { "blockspin", "rivals", "killstreak", "fps", "shooter", "gun" }
+local PRESETS = {
+    Shooter = { espNPC = false, aimNPC = false, mapWide = false, espDist = 1500 },
+    TowerDefense = { espNPC = true, aimNPC = true, mapWide = true, espDist = 3000 },
+    Generic = { espNPC = false, aimNPC = false, mapWide = false, espDist = 1500 },
+}
+
+local function classify(name)
+    local n = string.lower(name)
+    if n:find("tower defen", 1, true) or n:find("%f[%a]td%f[%A]") then
+        return "TowerDefense"
+    end
+    for _, w in ipairs(SHOOTER_WORDS) do
+        if n:find(w, 1, true) then
+            return "Shooter"
+        end
+    end
+    return "Generic"
+end
+
+local function applyKind(kind)
+    local p = PRESETS[kind] or PRESETS.Generic
+    CFG.ESP.NPCs, CFG.Aim.NPCs, CFG.NPC.MapWide, CFG.ESP.MaxDistance = p.espNPC, p.aimNPC, p.mapWide, p.espDist
+    GameInfo.Kind = PRESETS[kind] and kind or "Generic"
+    flushESP()
+    refreshMenu()
+end
+
+local function setMode(mode)
+    CFG.Game.Mode = mode
+    applyKind(mode == "Auto" and classify(GameInfo.Name) or mode)
+end
+
+local function detectGame()
+    local ok, info = pcall(function() return MarketplaceService:GetProductInfo(game.PlaceId) end)
+    local name = ok and type(info) == "table" and info.Name or nil
+    if type(name) ~= "string" or name == "" then
+        name = tostring(game.Name)
+    end
+    GameInfo.Name = name
+    print(("[Aero] game: %q -> preset %s (mode %s)"):format(name, classify(name), CFG.Game.Mode))
+    setMode(CFG.Game.Mode)
+end
+
+-- ============================================================================
+-- Learn shots: measures which channel the game's gun uses (see the header comment).
+-- ============================================================================
+local function learnShots()
+    if learn.active then return end
+    if not silentAvailable then
+        learn.status = "Learn: this executor has no hookmetamethod."
+        warn("[Aero] learn needs hookmetamethod / getnamecallmethod")
+        refreshMenu()
+        return
+    end
+    ensureIndexHook()
+    learn.idle, learn.shoot, learn.remIdle, learn.remShoot, learn.remArgs = {}, {}, {}, {}, {}
+    learn.found = nil
+    learn.phase = "idle"
+    learn.active = true
+    task.spawn(function()
+        learn.status = "Learn 1/2: do NOT shoot for 3 s (gun in hand)."
+        refreshMenu()
+        task.wait(3)
+        if unloaded then return end
+        learn.phase = "shoot"
+        learn.status = "Learn 2/2: SHOOT NOW for 6 s (tap fire many times)."
+        refreshMenu()
+        task.wait(6)
+        learn.active = false
+        if unloaded then return end
+
+        local lines = { ("[Aero learn] v%s %q"):format(VERSION, GameInfo.Name) }
+        local found, used = {}, {}
+        for _, ch in ipairs({ "Raycast", "ScreenRay", "MouseHit" }) do
+            local idle = (learn.idle[ch] or 0) * 2 -- 3 s of idle scaled to the 6 s shooting window
+            local shoot = learn.shoot[ch] or 0
+            local hit = shoot >= idle * 1.5 + 3
+            found[ch] = hit
+            if hit then used[#used + 1] = ch end
+            lines[#lines + 1] = ("%s: idle(x2)=%d shooting=%d -> %s"):format(ch, idle, shoot, hit and "USED when shooting" or "no change")
+        end
+        local remotes = {}
+        for remote, n in pairs(learn.remShoot) do
+            local idle = (learn.remIdle[remote] or 0) * 2
+            if n >= idle * 1.5 + 2 then
+                local okName, full = pcall(function() return remote:GetFullName() end)
+                remotes[#remotes + 1] = { n, ("remote %s | shots=%d idle(x2)=%d args=(%s)"):format(
+                    okName and full or tostring(remote), n, idle, learn.remArgs[remote] or "") }
+            end
+        end
+        table.sort(remotes, function(a, b) return a[1] > b[1] end)
+        for i = 1, math.min(#remotes, 8) do
+            lines[#lines + 1] = remotes[i][2]
+        end
+
+        learn.found = found
+        if #used > 0 then
+            learn.status = "Learn done: the game uses " .. table.concat(used, ", ") .. ". Tap 'Apply learned'."
+        elseif #remotes > 0 then
+            learn.status = "Learn done: shots go through RemoteEvents (report copied). Silent aim cannot redirect those."
+        else
+            learn.status = "Learn done: no shot signal. Equip a gun, shoot more, try again."
+        end
+        local report = table.concat(lines, "\n")
+        print(report)
+        if type(setclipboard) == "function" then
+            pcall(setclipboard, report)
+        end
+        refreshMenu()
+    end)
+end
+
+local function applyLearned()
+    local f = learn.found
+    if not f or not (f.Raycast or f.ScreenRay or f.MouseHit) then
+        warn("[Aero] nothing learned yet: run 'Learn shots' first (it must find a channel)")
+        return
+    end
+    CFG.Silent.Raycast = f.Raycast == true
+    CFG.Silent.ScreenRay = f.ScreenRay == true
+    CFG.Silent.MouseHit = f.MouseHit == true
+    if CFG.Silent.MouseHit then
+        ensureIndexHook()
+    end
+    learn.status = "Applied. Turn Silent aim on."
+    refreshMenu()
+end
+
+-- ============================================================================
+-- Detect mob folder: samples every Folder / Model that holds Model children twice,
+-- one second apart, and picks the container whose children moved the most. Nothing
+-- is guessed; start a wave first so the mobs are walking.
+-- ============================================================================
+local function detectMobFolder()
+    task.spawn(function()
+        local snap, containers = {}, {}
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            local cls = d.ClassName
+            if (cls == "Folder" or cls == "Model") and d ~= LocalPlayer.Character then
+                local kids
+                for _, c in ipairs(d:GetChildren()) do
+                    if c.ClassName == "Model" and not Players:GetPlayerFromCharacter(c) then
+                        kids = kids or {}
+                        kids[#kids + 1] = c
+                    end
+                end
+                if kids then
+                    containers[d] = kids
+                    for _, m in ipairs(kids) do
+                        snap[m] = m:GetPivot().Position
+                    end
+                end
+            end
+        end
+        task.wait(1)
+        if unloaded then return end
+        local ranked = {}
+        for d, kids in pairs(containers) do
+            local moved = 0
+            for _, m in ipairs(kids) do
+                if m.Parent and snap[m] and (m:GetPivot().Position - snap[m]).Magnitude > 0.5 then
+                    moved = moved + 1
+                end
+            end
+            if moved > 0 and d.Parent then
+                ranked[#ranked + 1] = { moved, #kids, d }
+            end
+        end
+        table.sort(ranked, function(a, b) return a[1] > b[1] end)
+        if #ranked == 0 then
+            warn("[Aero] no moving Models found: start a wave (mobs walking) and try again")
+            return
+        end
+        for i = 1, math.min(#ranked, 5) do
+            local r = ranked[i]
+            print(("[Aero] mob folder candidate #%d: %s | %d/%d models moved"):format(i, r[3]:GetFullName(), r[1], r[2]))
+        end
+        local full = ranked[1][3]:GetFullName()
+        local prefix = Workspace.Name .. "."
+        CFG.NPC.Folder = string.sub(full, 1, #prefix) == prefix and string.sub(full, #prefix + 1) or full
+        CFG.ESP.NPCs = true
+        CFG.Aim.NPCs = true
+        print("[Aero] mob folder set to: " .. CFG.NPC.Folder)
+        refreshMenu()
+    end)
+end
+
 -- ============================================================================
 -- Diagnostics: "Scan nearby" lists what is around you so game-specific features can
 -- be built from facts: prompts (E / hold), touch zones (circles), NPC humanoids, your
@@ -1270,6 +1960,18 @@ local function buildMenu()
         l.TextYAlignment = Enum.TextYAlignment.Top
     end
 
+    local function addInfo(get)
+        local l = newLabel(curPage, "", 12, COLORS.sub, Enum.Font.Gotham)
+        l.Size = UDim2.new(1, 0, 0, 48)
+        l.TextWrapped = true
+        l.TextYAlignment = Enum.TextYAlignment.Top
+        local function refresh()
+            l.Text = get()
+        end
+        refreshers[#refreshers + 1] = refresh
+        refresh()
+    end
+
     local function rowButton()
         local btn = Instance.new("TextButton")
         btn.Size = UDim2.new(1, 0, 0, ROW)
@@ -1433,7 +2135,12 @@ local function buildMenu()
     addToggle("Health text", function() return CFG.ESP.Health end, espFlag("Health"))
     addToggle("Distance", function() return CFG.ESP.Distance end, espFlag("Distance"))
     addToggle("Team check", function() return CFG.ESP.TeamCheck end, function(v) CFG.ESP.TeamCheck = v end)
-    addToggle("Show NPCs (cashiers)", function() return CFG.ESP.NPCs end, espFlag("NPCs"))
+    addToggle("Show NPCs / mobs", function() return CFG.ESP.NPCs end, espFlag("NPCs"))
+    addToggle("Map-wide NPC scan (TD mobs)", function() return CFG.NPC.MapWide end, function(v) CFG.NPC.MapWide = v end)
+    addStepper("Max NPCs shown", 5, 150, 5, function() return CFG.NPC.Max end, function(v) CFG.NPC.Max = v end)
+    addInfo(function() return "Mob folder: " .. (CFG.NPC.Folder == "" and "(none)" or CFG.NPC.Folder) end)
+    addAction("Detect mob folder (mobs must be walking)", detectMobFolder)
+    addAction("Clear mob folder", function() CFG.NPC.Folder = "" refreshMenu() end)
 
     -- Aim tab
     use("Aim")
@@ -1456,9 +2163,23 @@ local function buildMenu()
         addCycle("Method", hasMouseMoveRel and { "Camera", "Mouse" } or { "Camera" },
             function() return CFG.Aim.Method end, function(v) CFG.Aim.Method = v end)
     end
+    addHeader("Trigger bot")
+    addToggle("Trigger bot", function() return State.Trigger end, stateToggle("Trigger"))
+    addStepper("Trigger radius (px)", 4, 60, 2, function() return CFG.Trigger.Radius end, function(v) CFG.Trigger.Radius = v end)
+    addStepper("Trigger delay (s)", 0.02, 0.5, 0.02, function() return CFG.Trigger.Delay end, function(v) CFG.Trigger.Delay = v end)
+    addNote("Calls Tool:Activate() on your equipped Tool when a target is under the circle centre. Works only if the gun listens to Tool.Activated.")
     addHeader("Silent aim" .. (silentAvailable and "" or " (no hooks)"))
     addToggle("Silent aim", function() return State.Silent end, stateToggle("Silent"))
     addStepper("Hit chance (%)", 0, 100, 5, function() return CFG.Silent.HitChance end, function(v) CFG.Silent.HitChance = v end)
+    addToggle("Hook: raycasts (most guns)", function() return CFG.Silent.Raycast end, function(v) CFG.Silent.Raycast = v end)
+    addToggle("Hook: camera ray", function() return CFG.Silent.ScreenRay end, function(v) CFG.Silent.ScreenRay = v end)
+    addToggle("Hook: Mouse.Hit (old guns)", function() return CFG.Silent.MouseHit end, function(v)
+        CFG.Silent.MouseHit = v
+        if v then ensureIndexHook() end
+    end)
+    addAction("Learn shots (auto-detect hook)", learnShots)
+    addAction("Apply learned", applyLearned)
+    addInfo(function() return learn.status end)
     addToggle("Log remotes (console)", function() return CFG.Silent.LogRemotes end, function(v) CFG.Silent.LogRemotes = v end)
 
     -- Move tab
@@ -1467,6 +2188,13 @@ local function buildMenu()
     addToggle("Speed", function() return State.Speed end, stateToggle("Speed"))
     addCycle("Speed mode", { "WalkSpeed", "CFrame" }, function() return CFG.Move.Mode end, function(v) CFG.Move.Mode = v end)
     addStepper("Speed value", 16, 150, 4, function() return CFG.Move.Value end, function(v) CFG.Move.Value = v end)
+    addHeader("Jumping and air")
+    addToggle("Bunny hop", function() return State.Bhop end, stateToggle("Bhop"))
+    addToggle("Air jump", function() return State.AirJump end, stateToggle("AirJump"))
+    addToggle("Edge jump", function() return State.EdgeJump end, stateToggle("EdgeJump"))
+    addToggle("Air speed", function() return State.AirSpeed end, stateToggle("AirSpeed"))
+    addStepper("Air speed value", 16, 120, 4, function() return CFG.Air.Speed end, function(v) CFG.Air.Speed = v end)
+    addToggle("No-clip", function() return State.NoClip end, stateToggle("NoClip"))
     addHeader("Interaction")
     addToggle("Instant prompts (E / hold)", function() return State.Prompts end, stateToggle("Prompts"))
     addNote("Sets hold time of prompts to 0 on your side. Works only if the server does not enforce the timer.")
@@ -1483,6 +2211,17 @@ local function buildMenu()
     addToggle("Third person", function() return State.Third end, stateToggle("Third"))
     addStepper("Distance (studs)", 2, 120, 2, function() return CFG.Third.Distance end, function(v) CFG.Third.Distance = v end)
     addToggle("Show my body", function() return CFG.Third.ShowBody end, function(v) CFG.Third.ShowBody = v end)
+    addHeader("View")
+    addToggle("FOV", function() return State.Fov end, stateToggle("Fov"))
+    addStepper("FOV value", 40, 120, 5, function() return CFG.Fov.Value end, function(v) CFG.Fov.Value = v end)
+    addToggle("Aspect ratio", function() return State.Aspect end, stateToggle("Aspect"))
+    addStepper("Aspect (1 = normal)", 0.4, 1.5, 0.05, function() return CFG.Aspect.Value end, function(v) CFG.Aspect.Value = v end)
+    addToggle("Fullbright", function() return State.Fullbright end, stateToggle("Fullbright"))
+    addStepper("Brightness", 1, 6, 0.5, function() return CFG.Visual.Brightness end, function(v) CFG.Visual.Brightness = v end)
+    addToggle("Viewmodel offset", function() return State.ViewModel end, stateToggle("ViewModel"))
+    addStepper("Viewmodel X", -3, 3, 0.1, function() return CFG.ViewModel.X end, function(v) CFG.ViewModel.X = v end)
+    addStepper("Viewmodel Y", -3, 3, 0.1, function() return CFG.ViewModel.Y end, function(v) CFG.ViewModel.Y = v end)
+    addStepper("Viewmodel Z", -3, 3, 0.1, function() return CFG.ViewModel.Z end, function(v) CFG.ViewModel.Z = v end)
     addHeader("Skin changer (local)")
     addToggle("Skin", function() return State.Skin end, stateToggle("Skin"))
     addCycle("Color", { "Red", "Blue", "Gold", "Purple", "Green", "White", "Rainbow" },
@@ -1494,6 +2233,13 @@ local function buildMenu()
 
     -- Misc tab
     use("Misc")
+    addHeader("Game")
+    addCycle("Mode", { "Auto", "Shooter", "TowerDefense", "Generic" }, function() return CFG.Game.Mode end, setMode)
+    addInfo(function() return ("Detected: %s -> %s"):format(GameInfo.Name, GameInfo.Kind) end)
+    addNote("Auto picks a preset from the game name. TowerDefense shows all mobs map-wide; Shooter and Generic show players only.")
+    addHeader("Config")
+    addAction("Save config", saveConfig)
+    addAction("Load config", loadConfig)
     addHeader("Diagnostics")
     addAction("Scan nearby + copy report", scanNearby)
     addNote("Stand next to the cashier, the box pallet or the shelf circle, tap, then paste the report into the chat.")
@@ -1522,6 +2268,8 @@ do
         warn("[Aero] menu failed to build: " .. tostring(result) .. " (hotkeys still work)")
     end
 end
+
+task.spawn(safe("DetectGame", detectGame))
 
 -- ============================================================================
 -- Input (PC hotkeys), focus, unload
@@ -1555,12 +2303,19 @@ end))
 Unload = function()
     if unloaded then return end
     unloaded = true
-    State.ESP, State.Aim, State.Silent, State.Speed, State.AntiAim, State.Third, State.Skin, State.Prompts =
-        false, false, false, false, false, false, false, false
+    for key in pairs(State) do
+        State[key] = false
+    end
     silentTarget = nil
 
+    learn.active = false
+    setMapWide(false)
     if H and H.impl == hookImpl then
         H.impl = nil -- the metamethod hook stays installed but passes every call straight through
+    end
+    local I = genv.AeroIndexHook
+    if I and I.impl == indexImpl then
+        I.impl = nil
     end
     pcall(function() RunService:UnbindFromRenderStep(FRAME_BIND) end)
     pcall(function() RunService:UnbindFromRenderStep(UNDO_BIND) end)
@@ -1570,6 +2325,11 @@ Unload = function()
     restoreSpeed()
     restoreSkin()
     restorePrompts()
+    restoreNoClip()
+    restoreVisuals()
+    if fovOrig and Workspace.CurrentCamera then
+        Workspace.CurrentCamera.FieldOfView = fovOrig
+    end
 
     for plr, e in pairs(entries) do
         destroyEntry(e)
