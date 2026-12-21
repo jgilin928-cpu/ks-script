@@ -26,7 +26,7 @@
       * CFG.ExpectedGameId is unset (nil); the script prints game.GameId / PlaceId.
 ]]
 
-local VERSION = "1.5.0"
+local VERSION = "1.5.1"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -132,6 +132,7 @@ local CFG = {
         Max = 40,              -- at most this many NPCs are shown / targeted (the nearest ones)
     },
 
+    Prompts = { Hold = 0.1, Filter = "All" }, -- hold time (s) written to prompts; Filter "All" or "Grab a box" (6-SEVEN stocker)
     Trigger = { Radius = 14, Delay = 0.1 }, -- pixels around the aim origin; seconds between Tool:Activate() calls
     Air = { Speed = 40 },      -- UNCALIBRATED horizontal studs/s while airborne
     Fov = { Value = 100 },     -- camera field of view in degrees
@@ -956,10 +957,14 @@ local ProximityPromptService = game:GetService("ProximityPromptService")
 local promptOriginal = setmetatable({}, { __mode = "k" }) -- [ProximityPrompt] = { HoldDuration, RequiresLineOfSight }
 
 local function instantPrompt(prompt)
+    local f = CFG.Prompts.Filter
+    if f ~= "All" and not string.find(string.lower(prompt.ActionText), string.lower(f), 1, true) then
+        return -- the filter is a text match on the prompt's action text
+    end
     if not promptOriginal[prompt] then
         promptOriginal[prompt] = { HoldDuration = prompt.HoldDuration, RequiresLineOfSight = prompt.RequiresLineOfSight }
     end
-    prompt.HoldDuration = 0
+    prompt.HoldDuration = CFG.Prompts.Hold
     prompt.RequiresLineOfSight = false
 end
 
@@ -1617,6 +1622,36 @@ local function detectMobFolder()
     end)
 end
 
+-- Log touches: for 12 s prints every part your character touches (e.g. the yellow
+-- Shelf circle) so its real name / path can be read instead of guessed.
+local function logTouches()
+    local _, _, root = getLive(LocalPlayer)
+    local char = LocalPlayer.Character
+    if not char then return end
+    local lines, seen = { "[Aero touches] walk onto the Shelf circle now (12 s)" }, {}
+    print(lines[1])
+    local cs = {}
+    for _, d in ipairs(char:GetDescendants()) do
+        if d:IsA("BasePart") then
+            cs[#cs + 1] = d.Touched:Connect(function(other)
+                if not other:IsDescendantOf(char) and not seen[other] then
+                    seen[other] = true
+                    local l = ("TOUCH %s | size=%s canCollide=%s"):format(other:GetFullName(), tostring(other.Size), tostring(other.CanCollide))
+                    lines[#lines + 1] = l
+                    print("[Aero] " .. l)
+                end
+            end)
+        end
+    end
+    task.delay(12, function()
+        for _, c in ipairs(cs) do c:Disconnect() end
+        if type(setclipboard) == "function" then
+            pcall(setclipboard, table.concat(lines, "\n"))
+        end
+        print("[Aero] touch log done (" .. (#lines - 1) .. " parts, copied if possible)")
+    end)
+end
+
 -- ============================================================================
 -- Diagnostics: "Scan nearby" lists what is around you so game-specific features can
 -- be built from facts: prompts (E / hold), touch zones (circles), NPC humanoids, your
@@ -2197,7 +2232,9 @@ local function buildMenu()
     addToggle("No-clip", function() return State.NoClip end, stateToggle("NoClip"))
     addHeader("Interaction")
     addToggle("Instant prompts (E / hold)", function() return State.Prompts end, stateToggle("Prompts"))
-    addNote("Sets hold time of prompts to 0 on your side. Works only if the server does not enforce the timer.")
+    addStepper("Hold time (s)", 0, 1, 0.05, function() return CFG.Prompts.Hold end, function(v) CFG.Prompts.Hold = v end)
+    addCycle("Only prompts", { "All", "Grab a box" }, function() return CFG.Prompts.Filter end, function(v) CFG.Prompts.Filter = v end)
+    addNote("Sets the hold time of prompts on your side (seen in the 6-SEVEN stocker job: 'Grab a box'). Re-approach the prompt after changing it. Works only if the server does not enforce the timer.")
     addHeader("Anti-aim")
     addToggle("Anti-aim", function() return State.AntiAim end, stateToggle("AntiAim"))
     addCycle("Mode", { "Spin", "Jitter", "Random", "Backward", "Sideways" },
@@ -2242,6 +2279,7 @@ local function buildMenu()
     addAction("Load config", loadConfig)
     addHeader("Diagnostics")
     addAction("Scan nearby + copy report", scanNearby)
+    addAction("Log touches 12 s (Shelf circle)", logTouches)
     addNote("Stand next to the cashier, the box pallet or the shelf circle, tap, then paste the report into the chat.")
     addHeader("Script")
     local unloadBtn = rowButton()
