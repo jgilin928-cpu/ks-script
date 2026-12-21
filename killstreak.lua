@@ -18,7 +18,7 @@
         game.GameId / game.PlaceId on load so you can copy the value.
 ]]
 
-local VERSION = "1.1.0"
+local VERSION = "1.2.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -51,7 +51,7 @@ local CFG = {
         Unload = Enum.KeyCode.Delete,
     },
 
-    Start = { ESP = true, Aim = false, Silent = false, Speed = false, AntiAim = false, Third = false, Skin = false, Menu = true },
+    Start = { ESP = true, Aim = false, Silent = false, Speed = false, AntiAim = false, Third = false, Skin = false, Prompts = false, Menu = true },
 
     ESP = {
         TeamCheck = true,      -- if Player.Team is nil (free-for-all) everyone counts as enemy
@@ -164,6 +164,7 @@ local State = {
     AntiAim = CFG.Start.AntiAim,
     Third = CFG.Start.Third,
     Skin = CFG.Start.Skin,
+    Prompts = CFG.Start.Prompts,
 }
 local conns = {}
 local unloaded = false
@@ -627,6 +628,36 @@ local function updateSkin(dt)
     end
 end
 
+-- Instant prompts: sets the hold time of every ProximityPrompt that appears near you
+-- to 0 on your client (originals are stored and restored). This only helps when the
+-- server accepts a prompt trigger without enforcing the hold time itself; whether
+-- the game's robberies work that way is UNKNOWN until tested.
+local ProximityPromptService = game:GetService("ProximityPromptService")
+local promptOriginal = setmetatable({}, { __mode = "k" }) -- [ProximityPrompt] = { HoldDuration, RequiresLineOfSight }
+
+local function instantPrompt(prompt)
+    if not promptOriginal[prompt] then
+        promptOriginal[prompt] = { HoldDuration = prompt.HoldDuration, RequiresLineOfSight = prompt.RequiresLineOfSight }
+    end
+    prompt.HoldDuration = 0
+    prompt.RequiresLineOfSight = false
+end
+
+local function restorePrompts()
+    for prompt, o in pairs(promptOriginal) do
+        if prompt.Parent then
+            prompt.HoldDuration, prompt.RequiresLineOfSight = o.HoldDuration, o.RequiresLineOfSight
+        end
+        promptOriginal[prompt] = nil
+    end
+end
+
+track(ProximityPromptService.PromptShown:Connect(safe("Prompts", function(prompt)
+    if State.Prompts then
+        instantPrompt(prompt)
+    end
+end)))
+
 local appliedPull = 0
 local bodyTimer = 0
 local UNDO_BIND = "AeroKSUndoPull"
@@ -809,6 +840,9 @@ local function toggle(name)
     end
     if name == "Skin" and not State.Skin then
         restoreSkin()
+    end
+    if name == "Prompts" and not State.Prompts then
+        restorePrompts()
     end
     print(("[Aero] %s: %s"):format(name, State[name] and "ON" or "OFF"))
     refreshMenu()
@@ -1238,6 +1272,9 @@ local function buildMenu()
     addToggle("Speed", function() return State.Speed end, stateToggle("Speed"))
     addCycle("Speed mode", { "WalkSpeed", "CFrame" }, function() return CFG.Move.Mode end, function(v) CFG.Move.Mode = v end)
     addStepper("Speed value", 16, 150, 4, function() return CFG.Move.Value end, function(v) CFG.Move.Value = v end)
+    addHeader("Interaction")
+    addToggle("Instant prompts (E / hold)", function() return State.Prompts end, stateToggle("Prompts"))
+    addNote("Sets hold time of prompts to 0 on your side. Works only if the server does not enforce the timer.")
     addHeader("Anti-aim")
     addToggle("Anti-aim", function() return State.AntiAim end, stateToggle("AntiAim"))
     addCycle("Mode", { "Spin", "Jitter", "Random", "Backward", "Sideways" },
@@ -1320,8 +1357,8 @@ end))
 Unload = function()
     if unloaded then return end
     unloaded = true
-    State.ESP, State.Aim, State.Silent, State.Speed, State.AntiAim, State.Third, State.Skin =
-        false, false, false, false, false, false, false
+    State.ESP, State.Aim, State.Silent, State.Speed, State.AntiAim, State.Third, State.Skin, State.Prompts =
+        false, false, false, false, false, false, false, false
     silentTarget = nil
 
     if H and H.impl == hookImpl then
@@ -1334,6 +1371,7 @@ Unload = function()
     aaRestore()
     restoreSpeed()
     restoreSkin()
+    restorePrompts()
 
     for plr, e in pairs(entries) do
         destroyEntry(e)
