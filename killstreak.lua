@@ -32,7 +32,7 @@
       * CFG.ExpectedGameId is unset (nil); the script prints game.GameId / PlaceId.
 ]]
 
-local VERSION = "1.6.2"
+local VERSION = "1.6.3"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -2740,13 +2740,13 @@ local function buildMenu()
     addHeader("Speed")
     addToggle("Speed", function() return State.Speed end, stateToggle("Speed"))
     addCycle("Speed mode", { "WalkSpeed", "CFrame" }, function() return CFG.Move.Mode end, function(v) CFG.Move.Mode = v end)
-    addStepper("Speed value", 16, 150, 4, function() return CFG.Move.Value end, function(v) CFG.Move.Value = v end)
+    addStepper("Speed value", 20, 350, 10, function() return CFG.Move.Value end, function(v) CFG.Move.Value = v end)
     addHeader("Jumping and air")
     addToggle("Bunny hop", function() return State.Bhop end, stateToggle("Bhop"))
     addToggle("Air jump", function() return State.AirJump end, stateToggle("AirJump"))
     addToggle("Edge jump", function() return State.EdgeJump end, stateToggle("EdgeJump"))
     addToggle("Air speed", function() return State.AirSpeed end, stateToggle("AirSpeed"))
-    addStepper("Air speed value", 16, 120, 4, function() return CFG.Air.Speed end, function(v) CFG.Air.Speed = v end)
+    addStepper("Air speed value", 20, 350, 10, function() return CFG.Air.Speed end, function(v) CFG.Air.Speed = v end)
     addToggle("No-clip", function() return State.NoClip end, stateToggle("NoClip"))
     addHeader("Interaction")
     addToggle("Instant prompts (E / hold)", function() return State.Prompts end, stateToggle("Prompts"))
