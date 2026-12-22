@@ -23,10 +23,16 @@
       * Tower defense: mobs are found by Humanoid (map-wide) or by a folder you detect
         with "Detect mob folder" (moving Models are measured, nothing is guessed).
         Placing / upgrading towers needs the game's remotes and is NOT automated.
+      * Dead check: Humanoid health / Dead state, a Humanoid that vanished, the attributes
+        Dead / IsDead / Downed / Knocked (names are a guess), or a character outside the
+        Workspace. ESP, aim and silent aim skip anyone who is dead.
+      * Anti-aim: the fake pose is written after physics and undone before the next render,
+        so only the replicated pose changes; a ghost box shows it on your screen. Whether a
+        game's hit detection follows that pose is UNKNOWN per game and untested.
       * CFG.ExpectedGameId is unset (nil); the script prints game.GameId / PlaceId.
 ]]
 
-local VERSION = "1.5.1"
+local VERSION = "1.6.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -74,6 +80,11 @@ local CFG = {
         Distance = true,
         Color = Color3.fromRGB(255, 60, 60),
         NPCs = false,          -- also show non-player humanoids (shop cashiers, guards) in yellow
+        Style = "Corners",     -- "Corners" or "Box"
+        VisColors = true,      -- VisibleColor while you have line of sight, Color while hidden
+        VisibleColor = Color3.fromRGB(70, 255, 140),
+        Rainbow = false,       -- RGB cycling colour for everything ESP draws
+        Tracers = false,       -- line from the bottom centre of the screen to each target
     },
 
     Aim = {
@@ -93,6 +104,14 @@ local CFG = {
         NPCs = false,          -- also aim at non-player humanoids (e.g. a shop cashier)
     },
 
+    Circle = {                 -- the aim circle
+        Color = "Blue",        -- Blue, Purple, Red, Green, White, Gold
+        RGB = false,           -- rotating rainbow ring
+        Speed = 0.4,           -- rainbow cycles per second
+        Thickness = 2,
+        Dot = true,            -- centre dot
+    },
+
     Silent = {
         HitChance = 100,       -- percent of shots that get redirected
         OriginRadius = 25,     -- only rays that start this close to the camera count as "your shots"
@@ -100,6 +119,9 @@ local CFG = {
         Raycast = true,        -- redirect workspace:Raycast / FindPartOnRay* (most hitscan guns)
         ScreenRay = false,     -- redirect Camera:ScreenPointToRay / ViewportPointToRay (can also affect clicks)
         MouseHit = false,      -- redirect Mouse.Hit / Mouse.Target (old-style guns); installs an __index hook
+        Wide = true,           -- Bullet 360: any visible enemy in any direction, the camera and circle do not matter
+        WideVisible = true,    -- 360 only picks targets you have line of sight to (from your head)
+        PauseAim = true,       -- while Silent is on the camera aim stays still: only the bullets are redirected
     },
 
     Move = {
@@ -108,9 +130,13 @@ local CFG = {
     },
 
     AntiAim = {
-        Mode = "Spin",         -- Spin, Jitter, Random, Backward, Sideways
+        Mode = "Desync",       -- Spin, Jitter, Random, Backward, Sideways, Desync, Hybrid, Lay
         SpinSpeed = 900,       -- UNCALIBRATED, degrees per second
         JitterAngle = 120,     -- UNCALIBRATED, degrees either side of the real yaw
+        DesyncRange = 3,       -- UNCALIBRATED studs of fake sideways offset (Desync / Hybrid); large values may trip a server check
+        Ghost = true,          -- shows a box where the fake pose is
+        PauseOnShoot = true,   -- no fake pose for PauseTime seconds after you fire (Tool.Activated or left click)
+        PauseTime = 0.35,
     },
 
     Third = {
@@ -220,13 +246,50 @@ end
 
 -- Callbacks run inside pcall so one failing feature cannot kill the others; the
 -- first error of each feature is printed once to the console.
+local function toast(text)
+    pcall(function()
+        local parent = guiRoot.Parent
+        local old = parent:FindFirstChild("AeroKSToast")
+        if old then old:Destroy() end
+        local g = Instance.new("ScreenGui")
+        g.Name = "AeroKSToast"
+        g.ResetOnSpawn = false
+        g.IgnoreGuiInset = true
+        g.DisplayOrder = 2000
+        g.Parent = parent
+        local l = Instance.new("TextLabel")
+        l.AnchorPoint = Vector2.new(0.5, 0)
+        l.Position = UDim2.new(0.5, 0, 0, 70)
+        l.Size = UDim2.new(0.8, 0, 0, 0)
+        l.AutomaticSize = Enum.AutomaticSize.Y
+        l.BackgroundColor3 = Color3.fromRGB(150, 40, 50)
+        l.BackgroundTransparency = 0.12
+        l.TextColor3 = Color3.new(1, 1, 1)
+        l.Font = Enum.Font.GothamBold
+        l.TextSize = 14
+        l.TextWrapped = true
+        l.Text = text
+        l.Parent = g
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, 8)
+        c.Parent = l
+        local p = Instance.new("UIPadding")
+        p.PaddingTop, p.PaddingBottom = UDim.new(0, 8), UDim.new(0, 8)
+        p.PaddingLeft, p.PaddingRight = UDim.new(0, 10), UDim.new(0, 10)
+        p.Parent = l
+        task.delay(9, function() g:Destroy() end)
+    end)
+end
+
 local reported = {}
 local function safe(name, fn)
     return function(...)
         local ok, err = pcall(fn, ...)
         if not ok and not reported[name] then
             reported[name] = true
-            warn(("[Aero] %s failed: %s"):format(name, tostring(err)))
+            local msg = ("[Aero] %s failed: %s"):format(name, tostring(err))
+            warn(msg)
+            toast(string.sub(msg, 1, 220)) -- visible on a phone without the console
         end
     end
 end
@@ -234,12 +297,29 @@ end
 -- ============================================================================
 -- Shared helpers
 -- ============================================================================
+local hadHum = setmetatable({}, { __mode = "k" }) -- characters that had a Humanoid once
+local DEAD_ATTRS = { "Dead", "IsDead", "Downed", "Knocked" } -- guessed names used by custom health systems
+
 local function getLiveChar(char)
-    if not char then return nil end
+    if not char or not char:IsDescendantOf(Workspace) then return nil end
     local hum = char:FindFirstChildOfClass("Humanoid") -- nil in games with custom characters: health is then unknown
+    if hum then
+        hadHum[char] = true
+        local hp = hum.Health
+        if hp <= 0 or hp ~= hp or hum:GetState() == Enum.HumanoidStateType.Dead then
+            return nil
+        end
+    elseif hadHum[char] then
+        return nil -- the game removed the Humanoid: the character is dead / ragdolled away
+    end
+    for _, a in ipairs(DEAD_ATTRS) do
+        if char:GetAttribute(a) == true then
+            return nil
+        end
+    end
     local root = char:FindFirstChild(CFG.Rig.Root) or char.PrimaryPart or char:FindFirstChild(CFG.Rig.Head)
         or char:FindFirstChildWhichIsA("BasePart")
-    if not root or not root:IsA("BasePart") or (hum and hum.Health <= 0) then
+    if not root or not root:IsA("BasePart") then
         return nil
     end
     local p = root.Position
@@ -401,7 +481,20 @@ end
 -- ============================================================================
 -- ESP (Highlight + BillboardGui only, works without the Drawing library)
 -- ============================================================================
-local entries = {} -- [Player] = entry
+local entries = {} -- [Player or Model] = entry
+local isVisible -- defined in the targeting section below
+local overlay -- ScreenGui for tracers, created on first use
+
+local function getOverlay()
+    if overlay and overlay.Parent then return overlay end
+    overlay = Instance.new("ScreenGui")
+    overlay.Name = "AeroKSOverlay"
+    overlay.ResetOnSpawn = false
+    overlay.IgnoreGuiInset = true
+    overlay.DisplayOrder = 998
+    overlay.Parent = guiRoot.Parent
+    return overlay
+end
 
 local function makeStroke(parent, color, thickness)
     local s = Instance.new("UIStroke")
@@ -411,17 +504,49 @@ local function makeStroke(parent, color, thickness)
     return s
 end
 
+local function roundObj(obj, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius)
+    c.Parent = obj
+end
+
+local function esc(s)
+    return (tostring(s):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;"))
+end
+
+local function hex(c)
+    return ("#%02X%02X%02X"):format(math.floor(c.R * 255 + 0.5), math.floor(c.G * 255 + 0.5), math.floor(c.B * 255 + 0.5))
+end
+
+-- Four L-shaped corners instead of a full rectangle.
+local function addCorners(frame, list)
+    for _, ax in ipairs({ 0, 1 }) do
+        for _, ay in ipairs({ 0, 1 }) do
+            for k = 1, 2 do
+                local f = Instance.new("Frame")
+                f.AnchorPoint = Vector2.new(ax, ay)
+                f.Position = UDim2.fromScale(ax, ay)
+                f.Size = k == 1 and UDim2.new(0.3, 0, 0, 2) or UDim2.new(0, 2, 0.22, 0)
+                f.BorderSizePixel = 0
+                f.Parent = frame
+                list[#list + 1] = f
+            end
+        end
+    end
+end
+
 local function createEntry(key, char, root, name)
-    local e = { key = key, char = char, name = name }
-    local color = key:IsA("Player") and CFG.ESP.Color or Color3.fromRGB(255, 210, 60)
+    local isPlayer = key:IsA("Player")
+    local color = isPlayer and CFG.ESP.Color or Color3.fromRGB(255, 210, 60)
+    local e = { key = key, char = char, root = root, name = name, isPlayer = isPlayer, strokes = {}, fills = {} }
 
     if CFG.ESP.Chams then
         local h = Instance.new("Highlight")
         h.Adornee = char
         h.FillColor = color
-        h.FillTransparency = 0.5
+        h.FillTransparency = 0.55
         h.OutlineColor = Color3.new(1, 1, 1)
-        h.OutlineTransparency = 0
+        h.OutlineTransparency = 0.1
         h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
         h.Parent = guiRoot
         e.highlight = h
@@ -439,15 +564,21 @@ local function createEntry(key, char, root, name)
         frame.BorderSizePixel = 0
         frame.Size = UDim2.fromScale(1, 1)
         frame.Parent = gui
-        makeStroke(frame, color, 2)
+        if CFG.ESP.Style == "Box" then
+            e.strokes[#e.strokes + 1] = makeStroke(frame, color, 2)
+        else
+            addCorners(frame, e.fills)
+        end
 
         local barBg = Instance.new("Frame")
-        barBg.BackgroundColor3 = Color3.new(0, 0, 0)
+        barBg.BackgroundColor3 = Color3.fromRGB(10, 10, 14)
+        barBg.BackgroundTransparency = 0.2
         barBg.BorderSizePixel = 0
-        barBg.Position = UDim2.new(0, -7, 0, 0)
+        barBg.Position = UDim2.new(0, -8, 0, 0)
         barBg.Size = UDim2.new(0, 4, 1, 0)
         barBg.Visible = false
         barBg.Parent = frame
+        roundObj(barBg, 2)
         local fill = Instance.new("Frame")
         fill.BackgroundColor3 = Color3.fromRGB(0, 255, 0)
         fill.BorderSizePixel = 0
@@ -455,6 +586,7 @@ local function createEntry(key, char, root, name)
         fill.Position = UDim2.fromScale(0, 1)
         fill.Size = UDim2.fromScale(1, 1)
         fill.Parent = barBg
+        roundObj(fill, 2)
 
         gui.Parent = guiRoot
         e.boxGui, e.barBg, e.barFill = gui, barBg, fill
@@ -464,20 +596,47 @@ local function createEntry(key, char, root, name)
         local gui = Instance.new("BillboardGui")
         gui.Adornee = root
         gui.AlwaysOnTop = true
-        gui.Size = UDim2.fromOffset(260, 40)
-        gui.StudsOffsetWorldSpace = Vector3.new(0, 3.9, 0)
+        gui.Size = UDim2.fromOffset(280, 70)
+        gui.StudsOffsetWorldSpace = Vector3.new(0, 3.6, 0)
         gui.MaxDistance = CFG.ESP.MaxDistance
         local label = Instance.new("TextLabel")
-        label.BackgroundTransparency = 1
-        label.Size = UDim2.fromScale(1, 1)
+        label.AnchorPoint = Vector2.new(0.5, 1)
+        label.Position = UDim2.fromScale(0.5, 1)
+        label.Size = UDim2.new(0, 0, 0, 0)
+        label.AutomaticSize = Enum.AutomaticSize.XY
+        label.BackgroundColor3 = Color3.fromRGB(12, 12, 18)
+        label.BackgroundTransparency = 0.4
+        label.BorderSizePixel = 0
+        label.RichText = true
         label.TextColor3 = Color3.new(1, 1, 1)
-        label.Font = Enum.Font.SourceSansBold
-        label.TextSize = 17
+        label.Font = Enum.Font.GothamMedium
+        label.TextSize = 14
         label.Text = ""
         label.Parent = gui
-        makeStroke(label, Color3.new(0, 0, 0), 1.5).ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+        roundObj(label, 6)
+        local pad = Instance.new("UIPadding")
+        pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 3), UDim.new(0, 3)
+        pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 7), UDim.new(0, 7)
+        pad.Parent = label
+        local st = makeStroke(label, color, 1)
+        st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        st.Transparency = 0.35
+        e.strokes[#e.strokes + 1] = st
         gui.Parent = guiRoot
         e.labelGui, e.label = gui, label
+    end
+
+    if CFG.ESP.Tracers then
+        local t = Instance.new("Frame")
+        t.AnchorPoint = Vector2.new(0.5, 0.5)
+        t.BorderSizePixel = 0
+        t.BackgroundColor3 = color
+        t.BackgroundTransparency = 0.25
+        t.Size = UDim2.fromOffset(0, 1.5)
+        t.Visible = false
+        t.Parent = getOverlay()
+        e.tracer = t
+        e.fills[#e.fills + 1] = t
     end
 
     return e
@@ -487,31 +646,56 @@ local function destroyEntry(e)
     if e.highlight then e.highlight:Destroy() end
     if e.boxGui then e.boxGui:Destroy() end
     if e.labelGui then e.labelGui:Destroy() end
+    if e.tracer then e.tracer:Destroy() end
+end
+
+local function paintEntry(e, color)
+    if e.lastColor == color then return end
+    e.lastColor = color
+    if e.highlight then e.highlight.FillColor = color end
+    for _, s in ipairs(e.strokes) do s.Color = color end
+    for _, f in ipairs(e.fills) do f.BackgroundColor3 = color end
+end
+
+local function entryColor(e, visible)
+    if CFG.ESP.Rainbow then
+        return Color3.fromHSV((os.clock() * 0.35) % 1, 0.8, 1)
+    end
+    if not e.isPlayer then
+        return Color3.fromRGB(255, 210, 60)
+    end
+    if CFG.ESP.VisColors and visible then
+        return CFG.ESP.VisibleColor
+    end
+    return CFG.ESP.Color
 end
 
 local function drawEntry(e, hum, dist)
     if e.label then
         local lines = {}
         if CFG.ESP.Name then
-            lines[#lines + 1] = e.name
+            lines[#lines + 1] = "<b>" .. esc(e.name) .. "</b>"
         end
         local info = {}
         if CFG.ESP.Health and hum then
-            info[#info + 1] = ("%d HP"):format(math.floor(hum.Health + 0.5))
+            local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
+            local hc = Color3.fromRGB(255, 70, 70):Lerp(Color3.fromRGB(90, 255, 120), frac)
+            info[#info + 1] = ('<font color="%s">%d HP</font>'):format(hex(hc), math.floor(hum.Health + 0.5))
         end
         if CFG.ESP.Distance then
-            info[#info + 1] = ("%dm"):format(math.floor(dist + 0.5))
+            info[#info + 1] = ('<font color="#B4B4C8">%dm</font>'):format(math.floor(dist + 0.5))
         end
         if #info > 0 then
             lines[#lines + 1] = table.concat(info, "  ")
         end
+        e.label.Visible = #lines > 0
         e.label.Text = table.concat(lines, "\n")
     end
     if e.barBg then
         if hum and CFG.ESP.Health then
             local frac = math.clamp(hum.Health / math.max(hum.MaxHealth, 1), 0, 1)
             e.barFill.Size = UDim2.fromScale(1, frac)
-            e.barFill.BackgroundColor3 = Color3.fromRGB(255, 0, 0):Lerp(Color3.fromRGB(0, 255, 0), frac)
+            e.barFill.BackgroundColor3 = Color3.fromRGB(255, 70, 70):Lerp(Color3.fromRGB(70, 255, 110), frac)
             e.barBg.Visible = true
         else
             e.barBg.Visible = false
@@ -520,12 +704,13 @@ local function drawEntry(e, hum, dist)
 end
 
 local function showEntry(key, char, hum, root, cam, name)
-    local dist = (cam.CFrame.Position - root.Position).Magnitude
+    local camPos = cam.CFrame.Position
+    local dist = (camPos - root.Position).Magnitude
     if dist > CFG.ESP.MaxDistance then
         return false
     end
     local e = entries[key]
-    if e and e.char ~= char then
+    if e and (e.char ~= char or e.root ~= root) then
         destroyEntry(e)
         entries[key] = nil
         e = nil
@@ -534,7 +719,28 @@ local function showEntry(key, char, hum, root, cam, name)
         e = createEntry(key, char, root, name)
         entries[key] = e
     end
+    local now = os.clock()
+    if CFG.ESP.VisColors and not CFG.ESP.Rainbow and now - (e.visAt or 0) > 0.12 then
+        e.visAt = now
+        e.visible = isVisible(camPos, root, char)
+    end
+    paintEntry(e, entryColor(e, e.visible))
     drawEntry(e, hum, dist)
+    if e.tracer then
+        local sp = cam:WorldToViewportPoint(root.Position)
+        if sp.Z > 0 then
+            local vs = cam.ViewportSize
+            local from = Vector2.new(vs.X / 2, vs.Y)
+            local to = Vector2.new(sp.X, sp.Y)
+            local d = to - from
+            e.tracer.Position = UDim2.fromOffset((from.X + to.X) / 2, (from.Y + to.Y) / 2)
+            e.tracer.Size = UDim2.fromOffset(d.Magnitude, 1.5)
+            e.tracer.Rotation = math.deg(math.atan2(d.Y, d.X))
+            e.tracer.Visible = true
+        else
+            e.tracer.Visible = false
+        end
+    end
     return true
 end
 
@@ -590,7 +796,7 @@ rayParams.IgnoreWater = true
 
 local inOwn = false -- true while our own raycasts run, so the silent-aim hook leaves them alone
 
-local function isVisible(origin, part, char)
+function isVisible(origin, part, char)
     local ignore = { guiRoot }
     if LocalPlayer.Character then
         ignore[#ignore + 1] = LocalPlayer.Character
@@ -651,12 +857,58 @@ local function selectTarget(cam, eye, origin2d, radius)
     return bestPart, bestPos
 end
 
+-- Bullet 360: the nearest (or most central) visible enemy in ANY direction. Line of
+-- sight is measured from your head, so the camera direction is irrelevant.
+local function selectWide(cam, eye)
+    local mine = LocalPlayer.Character
+    local head = mine and mine:FindFirstChild(CFG.Rig.Head)
+    local from = head and head.Position or eye
+    local look = cam.CFrame.LookVector
+    local bestKey, bestPart, bestPos
+    local function consider(char, root)
+        local want = char:FindFirstChild(CFG.Aim.Part) or root
+        local delta = want.Position - from
+        local dist = delta.Magnitude
+        if dist > CFG.Aim.MaxDistance or dist < 0.01 then return end
+        local key = dist
+        if CFG.Aim.Priority == "Crosshair" then
+            key = math.deg(math.acos(math.clamp(look:Dot(delta.Unit), -1, 1)))
+        end
+        if bestKey ~= nil and key >= bestKey then return end
+        local part = want
+        if CFG.Silent.WideVisible and not isVisible(from, want, char) then
+            part = (want ~= root and isVisible(from, root, char)) and root or nil
+            if not part then return end
+        end
+        bestKey, bestPart = key, part
+        bestPos = part.Position + root.AssemblyLinearVelocity * CFG.Aim.Predict
+    end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local char, _, root = getLive(plr)
+            if char and isEnemy(plr, CFG.Aim.TeamCheck) then
+                consider(char, root)
+            end
+        end
+    end
+    if CFG.Aim.NPCs then
+        for _, model in ipairs(npcList) do
+            local char, _, root = getLiveChar(model)
+            if char then
+                consider(char, root)
+            end
+        end
+    end
+    return bestPart, bestPos
+end
+
 -- ============================================================================
 -- Silent aim: hooks workspace:Raycast / FindPartOnRay* and, on request, logs remotes.
 -- The hook is installed once per executor session; reloads just swap H.impl.
 -- ============================================================================
 local silentTarget -- { part, pos } for the current frame, or nil
 local lastEye = Vector3.zero
+local lastRoot = Vector3.zero
 local aimBtnHeld = false
 local hud = {}
 
@@ -704,7 +956,7 @@ local function nearShooter(origin)
     if cam and (origin - cam.CFrame.Position).Magnitude <= radius then
         return true
     end
-    return (origin - lastEye).Magnitude <= radius
+    return (origin - lastEye).Magnitude <= radius or (origin - lastRoot).Magnitude <= radius
 end
 
 local lastLog = setmetatable({}, { __mode = "k" })
@@ -1027,6 +1279,16 @@ local function undoPull()
     end
 end
 
+local CIRCLE_COLORS = {
+    Blue = Color3.fromRGB(80, 170, 255),
+    Purple = Color3.fromRGB(150, 110, 255),
+    Red = Color3.fromRGB(255, 70, 70),
+    Green = Color3.fromRGB(70, 255, 140),
+    White = Color3.fromRGB(255, 255, 255),
+    Gold = Color3.fromRGB(255, 200, 60),
+}
+local CIRCLE_NAMES = { "Blue", "Purple", "Red", "Green", "White", "Gold" }
+
 local function aimHeld()
     if CFG.Aim.Trigger == "Auto" then return true end
     if aimBtnHeld then return true end
@@ -1057,34 +1319,75 @@ local function frameUpdate(dt)
         ensureIndexHook()
     end
 
-    if hud.circle then
-        hud.circle.Visible = State.Aim and CFG.Aim.ShowCircle
-        hud.circle.Position = UDim2.fromOffset(origin.X, origin.Y)
-        hud.circle.Size = UDim2.fromOffset(CFG.Aim.FOVRadius * 2, CFG.Aim.FOVRadius * 2)
-    end
     if hud.holdBtn then
         hud.holdBtn.Visible = isTouch and State.Aim and CFG.Aim.Trigger == "Hold"
     end
 
+    local meChar, _, meRoot = getLive(LocalPlayer)
+    if meRoot then
+        lastRoot = meRoot.Position
+    end
+    local pauseAim = State.Silent and CFG.Silent.PauseAim -- Silent on: the camera stays still
+    local wide = State.Silent and CFG.Silent.Wide
+    local locked = false
+
     silentTarget = nil
-    if (State.Aim or State.Silent) and focused and getLive(LocalPlayer) then
-        local part, pos = selectTarget(cam, lastEye, origin)
-        if part then
-            if State.Silent then
+    if (State.Aim or State.Silent) and focused and meChar then
+        if wide then
+            local part, pos = selectWide(cam, lastEye)
+            if part then
                 silentTarget = { part = part, pos = pos }
+                locked = true
             end
-            if State.Aim and aimHeld() and UserInputService:GetFocusedTextBox() == nil then
-                if CFG.Aim.Method == "Mouse" then
-                    local sp = cam:WorldToViewportPoint(pos)
-                    local alpha = CFG.Aim.Snap and 1 or (1 - math.exp(-CFG.Aim.Speed * dt))
-                    mousemoverel((sp.X - origin.X) * alpha, (sp.Y - origin.Y) * alpha)
-                else
-                    local goal = CFrame.lookAt(cam.CFrame.Position, pos)
-                    local alpha = CFG.Aim.Snap and 1 or (1 - math.exp(-CFG.Aim.Speed * dt))
-                    cam.CFrame = cam.CFrame:Lerp(goal, alpha)
+        end
+        if (State.Silent and not wide) or (State.Aim and not pauseAim) then
+            local part, pos = selectTarget(cam, lastEye, origin)
+            if part then
+                locked = true
+                if State.Silent and not wide then
+                    silentTarget = { part = part, pos = pos }
+                end
+                if State.Aim and not pauseAim and aimHeld() and UserInputService:GetFocusedTextBox() == nil then
+                    if CFG.Aim.Method == "Mouse" then
+                        local sp = cam:WorldToViewportPoint(pos)
+                        local alpha = CFG.Aim.Snap and 1 or (1 - math.exp(-CFG.Aim.Speed * dt))
+                        mousemoverel((sp.X - origin.X) * alpha, (sp.Y - origin.Y) * alpha)
+                    else
+                        local goal = CFrame.lookAt(cam.CFrame.Position, pos)
+                        local alpha = CFG.Aim.Snap and 1 or (1 - math.exp(-CFG.Aim.Speed * dt))
+                        cam.CFrame = cam.CFrame:Lerp(goal, alpha)
+                    end
                 end
             end
         end
+    end
+
+    if hud.circle then
+        local show = CFG.Aim.ShowCircle and ((State.Aim and not pauseAim) or (State.Silent and not wide))
+        hud.circle.Visible = show
+        if show then
+            local c = CFG.Circle
+            hud.circle.Position = UDim2.fromOffset(origin.X, origin.Y)
+            hud.circle.Size = UDim2.fromOffset(CFG.Aim.FOVRadius * 2, CFG.Aim.FOVRadius * 2)
+            hud.circleStroke.Thickness = c.Thickness + (locked and 1.5 or 0)
+            hud.circle.BackgroundTransparency = locked and 0.82 or 0.94
+            hud.circleDot.Visible = c.Dot
+            if c.RGB then
+                local t = os.clock() * c.Speed
+                hud.circleGrad.Enabled = true
+                hud.circleGrad.Rotation = (t * 360) % 360
+                hud.circleStroke.Color = Color3.new(1, 1, 1)
+                hud.circle.BackgroundColor3 = Color3.fromHSV(t % 1, 0.8, 1)
+            else
+                local col = CIRCLE_COLORS[c.Color] or CIRCLE_COLORS.Blue
+                hud.circleGrad.Enabled = false
+                hud.circleStroke.Color = col
+                hud.circle.BackgroundColor3 = col
+            end
+        end
+    end
+    if hud.fabGrad then
+        hud.fabGrad.Rotation = (os.clock() * 60) % 360
     end
 
     if State.Trigger and focused and os.clock() - lastShot >= CFG.Trigger.Delay and getLive(LocalPlayer) then
@@ -1152,20 +1455,71 @@ local function restoreSpeed()
     speedHum, speedOrig = nil, nil
 end
 
-local aaRoot, aaRealRot
+local aaRoot, aaRealRot, aaOffset
 local aaYaw = 0
 local aaFlip = false
+local aaPauseUntil = 0
 local AA_BIND = "AeroKSAntiAimRestore"
 
+-- Undo the fake pose before the next render: only the rotation and the offset we added
+-- are removed, so anything the physics did in between is kept.
 local function aaRestore()
     if aaRoot and aaRealRot and aaRoot.Parent then
-        aaRoot.CFrame = CFrame.new(aaRoot.Position) * aaRealRot
+        aaRoot.CFrame = CFrame.new(aaRoot.Position - (aaOffset or Vector3.zero)) * aaRealRot
     end
-    aaRoot, aaRealRot = nil, nil
+    aaRoot, aaRealRot, aaOffset = nil, nil, nil
 end
 
 pcall(function() RunService:UnbindFromRenderStep(AA_BIND) end)
 RunService:BindToRenderStep(AA_BIND, Enum.RenderPriority.First.Value, safe("AntiAimRestore", aaRestore))
+
+-- Firing pauses the fake pose so your own shots do not start from the offset pose.
+local hookedTools = setmetatable({}, { __mode = "k" })
+local function hookTool(tool)
+    if tool:IsA("Tool") and not hookedTools[tool] then
+        hookedTools[tool] = true
+        track(tool.Activated:Connect(function()
+            aaPauseUntil = os.clock() + CFG.AntiAim.PauseTime
+        end))
+    end
+end
+local function hookCharacter(char)
+    for _, c in ipairs(char:GetChildren()) do
+        hookTool(c)
+    end
+    track(char.ChildAdded:Connect(hookTool))
+end
+if LocalPlayer.Character then
+    hookCharacter(LocalPlayer.Character)
+end
+track(LocalPlayer.CharacterAdded:Connect(hookCharacter))
+
+-- Ghost: a client-only box at the fake pose, i.e. roughly what other players receive.
+local aaGhost
+local function ghostSet(cf)
+    if not CFG.AntiAim.Ghost then
+        if aaGhost then aaGhost.Parent = nil end
+        return
+    end
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    if not aaGhost then
+        local p = Instance.new("Part")
+        p.Name = "AeroGhost"
+        p.Anchored = true
+        p.CanCollide = false
+        p.CanQuery = false
+        p.CanTouch = false
+        p.CastShadow = false
+        p.Size = Vector3.new(2, 5, 1)
+        p.Material = Enum.Material.ForceField
+        p.Color = Color3.fromRGB(150, 110, 255)
+        p.Transparency = 0.3
+        aaGhost = p
+    end
+    aaGhost.CFrame = cf
+    aaGhost.Parent = cam
+end
 
 track(RunService.Heartbeat:Connect(safe("Movement", function(dt)
     local _, hum, root = getLive(LocalPlayer)
@@ -1191,26 +1545,47 @@ track(RunService.Heartbeat:Connect(safe("Movement", function(dt)
         restoreSpeed()
     end
 
-    if State.AntiAim and root then
-        aaRoot = root
-        aaRealRot = root.CFrame.Rotation
-        local mode = CFG.AntiAim.Mode
-        local rot
+    if aaGhost and aaGhost.Parent and not State.AntiAim then
+        aaGhost.Parent = nil
+    end
+    if State.AntiAim and root and os.clock() >= aaPauseUntil then
+        local cfg = CFG.AntiAim
+        local realCF = root.CFrame
+        local pos, rot = realCF.Position, realCF.Rotation
+        local mode = cfg.Mode
+        local newRot, offset = rot, Vector3.zero
+        local function sideOffset()
+            local a = math.random() * math.pi * 2
+            local r = cfg.DesyncRange * (0.6 + 0.4 * math.random())
+            return Vector3.new(math.cos(a) * r, 0, math.sin(a) * r)
+        end
         if mode == "Spin" then
-            aaYaw = (aaYaw + CFG.AntiAim.SpinSpeed * dt) % 360
-            rot = CFrame.Angles(0, math.rad(aaYaw), 0)
+            aaYaw = (aaYaw + cfg.SpinSpeed * dt) % 360
+            newRot = CFrame.Angles(0, math.rad(aaYaw), 0)
         elseif mode == "Jitter" then
             aaFlip = not aaFlip
-            local a = math.rad(CFG.AntiAim.JitterAngle)
-            rot = aaRealRot * CFrame.Angles(0, aaFlip and a or -a, 0)
+            local a = math.rad(cfg.JitterAngle)
+            newRot = rot * CFrame.Angles(0, aaFlip and a or -a, 0)
         elseif mode == "Random" then
-            rot = aaRealRot * CFrame.Angles(0, math.rad(math.random(-180, 180)), 0)
+            newRot = rot * CFrame.Angles(0, math.rad(math.random(-180, 180)), 0)
         elseif mode == "Backward" then
-            rot = aaRealRot * CFrame.Angles(0, math.pi, 0)
-        else -- Sideways
-            rot = aaRealRot * CFrame.Angles(0, math.rad(90), 0)
+            newRot = rot * CFrame.Angles(0, math.pi, 0)
+        elseif mode == "Sideways" then
+            newRot = rot * CFrame.Angles(0, math.rad(90), 0)
+        elseif mode == "Desync" then
+            offset = sideOffset()
+        elseif mode == "Hybrid" then
+            aaYaw = (aaYaw + cfg.SpinSpeed * dt) % 360
+            newRot = CFrame.Angles(0, math.rad(aaYaw), 0)
+            offset = sideOffset()
+        else -- Lay: face-down pose, hitbox much lower and flatter
+            newRot = rot * CFrame.Angles(math.rad(-90), 0, 0)
+            offset = Vector3.new(0, -1.5, 0)
         end
-        root.CFrame = CFrame.new(root.Position) * rot
+        aaRoot, aaRealRot, aaOffset = root, rot, offset
+        local fake = CFrame.new(pos + offset) * newRot
+        root.CFrame = fake
+        ghostSet(fake)
     end
 end)))
 
@@ -1782,6 +2157,17 @@ local function gradient(obj, c1, c2, rotation)
     g.Color = ColorSequence.new(c1, c2)
     g.Rotation = rotation or 0
     g.Parent = obj
+    return g
+end
+
+local function rainbowSequence()
+    local pts = {}
+    local cols = { Color3.fromRGB(255, 60, 60), Color3.fromRGB(255, 220, 60), Color3.fromRGB(70, 255, 120),
+        Color3.fromRGB(60, 220, 255), Color3.fromRGB(110, 90, 255), Color3.fromRGB(255, 80, 220), Color3.fromRGB(255, 60, 60) }
+    for i, c in ipairs(cols) do
+        pts[i] = ColorSequenceKeypoint.new((i - 1) / (#cols - 1), c)
+    end
+    return ColorSequence.new(pts)
 end
 
 local function newLabel(parent, text, size, color, font, alignX)
@@ -1807,7 +2193,8 @@ local function buildMenu()
     -- Aim circle at the aim origin (screen centre on a phone).
     local circle = Instance.new("Frame")
     circle.AnchorPoint = Vector2.new(0.5, 0.5)
-    circle.BackgroundTransparency = 1
+    circle.BackgroundColor3 = COLORS.accent2
+    circle.BackgroundTransparency = 0.94
     circle.BorderSizePixel = 0
     circle.Visible = false
     circle.Size = UDim2.fromOffset(CFG.Aim.FOVRadius * 2, CFG.Aim.FOVRadius * 2)
@@ -1816,9 +2203,23 @@ local function buildMenu()
     local cc = Instance.new("UICorner")
     cc.CornerRadius = UDim.new(1, 0)
     cc.Parent = circle
-    local cs = makeStroke(circle, COLORS.accent2, 2)
-    cs.Transparency = 0.15
-    hud.circle = circle
+    local cs = makeStroke(circle, COLORS.accent2, CFG.Circle.Thickness)
+    cs.Transparency = 0.05
+    local cg = Instance.new("UIGradient")
+    cg.Color = rainbowSequence()
+    cg.Enabled = false
+    cg.Parent = cs
+    local dot = Instance.new("Frame")
+    dot.AnchorPoint = Vector2.new(0.5, 0.5)
+    dot.Position = UDim2.fromScale(0.5, 0.5)
+    dot.Size = UDim2.fromOffset(5, 5)
+    dot.BackgroundColor3 = Color3.new(1, 1, 1)
+    dot.BorderSizePixel = 0
+    dot.Parent = circle
+    local dc = Instance.new("UICorner")
+    dc.CornerRadius = UDim.new(1, 0)
+    dc.Parent = dot
+    hud.circle, hud.circleStroke, hud.circleGrad, hud.circleDot = circle, cs, cg, dot
 
     -- On-screen hold-to-aim button (phone, Trigger = Hold).
     local hold = Instance.new("TextButton")
@@ -1849,11 +2250,13 @@ local function buildMenu()
     window.AnchorPoint = Vector2.new(0, 0.5)
     window.Position = UDim2.new(0, 62, 0.5, 0)
     window.Size = UDim2.new(0, 320, 0.92, 0)
-    window.BackgroundColor3 = COLORS.bg
+    window.BackgroundColor3 = Color3.new(1, 1, 1) -- the gradient below supplies the colour
+    window.BackgroundTransparency = 0.04
     window.BorderSizePixel = 0
     window.Visible = CFG.Start.Menu
     window.Parent = gui
-    rounded(window, 12)
+    rounded(window, 14)
+    gradient(window, Color3.fromRGB(28, 22, 46), Color3.fromRGB(12, 12, 18), 90)
     local ws = makeStroke(window, COLORS.accent, 1.5)
     ws.Transparency = 0.35
     hud.window = window
@@ -1908,8 +2311,8 @@ local function buildMenu()
     fab.Text = "AERO"
     fab.Parent = gui
     rounded(fab, 23)
-    gradient(fab, COLORS.accent, COLORS.accent2, 45)
-    makeStroke(fab, Color3.new(1, 1, 1), 1.5).Transparency = 0.5
+    hud.fabGrad = gradient(fab, COLORS.accent, COLORS.accent2, 45)
+    makeStroke(fab, Color3.new(1, 1, 1), 1.5).Transparency = 0.4
     track(fab.MouseButton1Click:Connect(function() window.Visible = not window.Visible end))
 
     -- Tabs.
@@ -1990,7 +2393,7 @@ local function buildMenu()
 
     local function addNote(text)
         local l = newLabel(curPage, text, 12, COLORS.sub, Enum.Font.Gotham)
-        l.Size = UDim2.new(1, 0, 0, 34)
+        l.Size = UDim2.new(1, 0, 0, math.max(34, math.ceil(#text / 40) * 15 + 4))
         l.TextWrapped = true
         l.TextYAlignment = Enum.TextYAlignment.Top
     end
@@ -2016,6 +2419,7 @@ local function buildMenu()
         btn.Text = ""
         btn.Parent = curPage
         rounded(btn, 10)
+        makeStroke(btn, COLORS.accent, 1).Transparency = 0.82
         return btn
     end
 
@@ -2169,6 +2573,13 @@ local function buildMenu()
     addToggle("Name", function() return CFG.ESP.Name end, espFlag("Name"))
     addToggle("Health text", function() return CFG.ESP.Health end, espFlag("Health"))
     addToggle("Distance", function() return CFG.ESP.Distance end, espFlag("Distance"))
+    addCycle("Box style", { "Corners", "Box" }, function() return CFG.ESP.Style end, function(v)
+        CFG.ESP.Style = v
+        flushESP()
+    end)
+    addToggle("Visibility colors (green = visible)", function() return CFG.ESP.VisColors end, function(v) CFG.ESP.VisColors = v end)
+    addToggle("RGB ESP", function() return CFG.ESP.Rainbow end, function(v) CFG.ESP.Rainbow = v end)
+    addToggle("Tracers", function() return CFG.ESP.Tracers end, espFlag("Tracers"))
     addToggle("Team check", function() return CFG.ESP.TeamCheck end, function(v) CFG.ESP.TeamCheck = v end)
     addToggle("Show NPCs / mobs", function() return CFG.ESP.NPCs end, espFlag("NPCs"))
     addToggle("Map-wide NPC scan (TD mobs)", function() return CFG.NPC.MapWide end, function(v) CFG.NPC.MapWide = v end)
@@ -2189,7 +2600,14 @@ local function buildMenu()
     addStepper("Smoothing speed", 1, 40, 1, function() return CFG.Aim.Speed end, function(v) CFG.Aim.Speed = v end)
     addStepper("Lead (s)", 0, 0.5, 0.02, function() return CFG.Aim.Predict end, function(v) CFG.Aim.Predict = v end)
     addToggle("Visible check", function() return CFG.Aim.VisibleCheck end, function(v) CFG.Aim.VisibleCheck = v end)
+    addHeader("Aim circle")
     addToggle("Show circle", function() return CFG.Aim.ShowCircle end, function(v) CFG.Aim.ShowCircle = v end)
+    addToggle("RGB circle", function() return CFG.Circle.RGB end, function(v) CFG.Circle.RGB = v end)
+    addStepper("RGB speed", 0.1, 2, 0.1, function() return CFG.Circle.Speed end, function(v) CFG.Circle.Speed = v end)
+    addCycle("Circle color", CIRCLE_NAMES, function() return CFG.Circle.Color end, function(v) CFG.Circle.Color = v end)
+    addStepper("Circle thickness", 1, 6, 1, function() return CFG.Circle.Thickness end, function(v) CFG.Circle.Thickness = v end)
+    addToggle("Center dot", function() return CFG.Circle.Dot end, function(v) CFG.Circle.Dot = v end)
+    addHeader("Aim assist (more)")
     addToggle("Include NPCs", function() return CFG.Aim.NPCs end, function(v) CFG.Aim.NPCs = v end)
     addToggle("Team check", function() return CFG.Aim.TeamCheck end, function(v) CFG.Aim.TeamCheck = v end)
     if not isTouch then
@@ -2205,6 +2623,10 @@ local function buildMenu()
     addNote("Calls Tool:Activate() on your equipped Tool when a target is under the circle centre. Works only if the gun listens to Tool.Activated.")
     addHeader("Silent aim" .. (silentAvailable and "" or " (no hooks)"))
     addToggle("Silent aim", function() return State.Silent end, stateToggle("Silent"))
+    addToggle("Bullet 360 (any direction)", function() return CFG.Silent.Wide end, function(v) CFG.Silent.Wide = v end)
+    addToggle("360: need line of sight", function() return CFG.Silent.WideVisible end, function(v) CFG.Silent.WideVisible = v end)
+    addToggle("Silent pauses camera aim", function() return CFG.Silent.PauseAim end, function(v) CFG.Silent.PauseAim = v end)
+    addNote("Bullet 360 picks a visible enemy around you, wherever the camera points. With it off, Silent uses the circle. Silent aim needs the right hook channel: run 'Learn shots' once per game.")
     addStepper("Hit chance (%)", 0, 100, 5, function() return CFG.Silent.HitChance end, function(v) CFG.Silent.HitChance = v end)
     addToggle("Hook: raycasts (most guns)", function() return CFG.Silent.Raycast end, function(v) CFG.Silent.Raycast = v end)
     addToggle("Hook: camera ray", function() return CFG.Silent.ScreenRay end, function(v) CFG.Silent.ScreenRay = v end)
@@ -2237,10 +2659,15 @@ local function buildMenu()
     addNote("Sets the hold time of prompts on your side (seen in the 6-SEVEN stocker job: 'Grab a box'). Re-approach the prompt after changing it. Works only if the server does not enforce the timer.")
     addHeader("Anti-aim")
     addToggle("Anti-aim", function() return State.AntiAim end, stateToggle("AntiAim"))
-    addCycle("Mode", { "Spin", "Jitter", "Random", "Backward", "Sideways" },
+    addCycle("Mode", { "Desync", "Hybrid", "Lay", "Spin", "Jitter", "Random", "Backward", "Sideways" },
         function() return CFG.AntiAim.Mode end, function(v) CFG.AntiAim.Mode = v end)
+    addStepper("Desync range (studs)", 1, 10, 1, function() return CFG.AntiAim.DesyncRange end, function(v) CFG.AntiAim.DesyncRange = v end)
+    addToggle("Ghost (shows the fake pose)", function() return CFG.AntiAim.Ghost end, function(v) CFG.AntiAim.Ghost = v end)
+    addToggle("Pause while shooting", function() return CFG.AntiAim.PauseOnShoot end, function(v) CFG.AntiAim.PauseOnShoot = v end)
+    addStepper("Pause time (s)", 0.1, 1, 0.05, function() return CFG.AntiAim.PauseTime end, function(v) CFG.AntiAim.PauseTime = v end)
     addStepper("Spin speed (deg/s)", 60, 1800, 60, function() return CFG.AntiAim.SpinSpeed end, function(v) CFG.AntiAim.SpinSpeed = v end)
     addStepper("Jitter angle (deg)", 15, 180, 15, function() return CFG.AntiAim.JitterAngle end, function(v) CFG.AntiAim.JitterAngle = v end)
+    addNote("Desync, Hybrid and Lay change the position / pose other players receive; the purple ghost box shows it on your screen. Whether the game's hit detection uses that pose is untested: ask a friend to watch.")
 
     -- Visual tab
     use("Visual")
@@ -2320,6 +2747,9 @@ end))
 
 local STATE_HOTKEYS = { "ESP", "Aim", "AntiAim", "Silent", "Speed", "Third" }
 track(UserInputService.InputBegan:Connect(function(input, processed)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        aaPauseUntil = os.clock() + CFG.AntiAim.PauseTime
+    end
     if processed then return end
     local k = input.KeyCode
     local hk = CFG.Hotkeys
@@ -2373,6 +2803,8 @@ Unload = function()
         destroyEntry(e)
         entries[plr] = nil
     end
+    if aaGhost then aaGhost:Destroy() end
+    if overlay then overlay:Destroy() end
     for _, c in ipairs(conns) do
         c:Disconnect()
     end
