@@ -32,7 +32,7 @@
       * CFG.ExpectedGameId is unset (nil); the script prints game.GameId / PlaceId.
 ]]
 
-local VERSION = "1.6.1"
+local VERSION = "1.6.2"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -133,8 +133,9 @@ local CFG = {
     },
 
     AntiAim = {
-        Mode = "Desync",       -- Spin, Jitter, Random, Backward, Sideways, Desync, Hybrid, Lay
-        SpinSpeed = 900,       -- UNCALIBRATED, degrees per second
+        Mode = "Spin",         -- Spin, Tornado, Hybrid, Desync, Lay, Jitter, Random, Backward, Sideways
+        SpinSpeed = 1500,      -- UNCALIBRATED, degrees per second
+        SpinDir = "Left",      -- Left, Right, Flip (reverses every 0.4 s)
         JitterAngle = 120,     -- UNCALIBRATED, degrees either side of the real yaw
         DesyncRange = 3,       -- UNCALIBRATED studs of fake sideways offset (Desync / Hybrid); large values may trip a server check
         Ghost = true,          -- shows a box where the fake pose is
@@ -1563,13 +1564,19 @@ track(RunService.Heartbeat:Connect(safe("Movement", function(dt)
         local pos, rot = realCF.Position, realCF.Rotation
         local mode = cfg.Mode
         local newRot, offset = rot, Vector3.zero
+        local dir = 1
+        if cfg.SpinDir == "Right" then
+            dir = -1
+        elseif cfg.SpinDir == "Flip" then
+            dir = (math.floor(os.clock() / 0.4) % 2 == 0) and 1 or -1
+        end
         local function sideOffset()
             local a = math.random() * math.pi * 2
             local r = cfg.DesyncRange * (0.6 + 0.4 * math.random())
             return Vector3.new(math.cos(a) * r, 0, math.sin(a) * r)
         end
         if mode == "Spin" then
-            aaYaw = (aaYaw + cfg.SpinSpeed * dt) % 360
+            aaYaw = (aaYaw + cfg.SpinSpeed * dir * dt) % 360
             newRot = CFrame.Angles(0, math.rad(aaYaw), 0)
         elseif mode == "Jitter" then
             aaFlip = not aaFlip
@@ -1584,9 +1591,13 @@ track(RunService.Heartbeat:Connect(safe("Movement", function(dt)
         elseif mode == "Desync" then
             offset = sideOffset()
         elseif mode == "Hybrid" then
-            aaYaw = (aaYaw + cfg.SpinSpeed * dt) % 360
+            aaYaw = (aaYaw + cfg.SpinSpeed * dir * dt) % 360
             newRot = CFrame.Angles(0, math.rad(aaYaw), 0)
             offset = sideOffset()
+        elseif mode == "Tornado" then -- fast spin with a wobbling tilt
+            aaYaw = (aaYaw + cfg.SpinSpeed * dir * dt) % 360
+            local t = os.clock() * 7
+            newRot = CFrame.Angles(0, math.rad(aaYaw), 0) * CFrame.Angles(math.rad(14 * math.sin(t)), 0, math.rad(14 * math.cos(t)))
         else -- Lay: face-down pose, hitbox much lower and flatter
             newRot = rot * CFrame.Angles(math.rad(-90), 0, 0)
             offset = Vector3.new(0, -1.5, 0)
@@ -2744,13 +2755,14 @@ local function buildMenu()
     addNote("Sets the hold time of prompts on your side (seen in the 6-SEVEN stocker job: 'Grab a box'). Re-approach the prompt after changing it. Works only if the server does not enforce the timer.")
     addHeader("Anti-aim")
     addToggle("Anti-aim", function() return State.AntiAim end, stateToggle("AntiAim"))
-    addCycle("Mode", { "Desync", "Hybrid", "Lay", "Spin", "Jitter", "Random", "Backward", "Sideways" },
+    addCycle("Mode", { "Spin", "Tornado", "Hybrid", "Desync", "Lay", "Jitter", "Random", "Backward", "Sideways" },
         function() return CFG.AntiAim.Mode end, function(v) CFG.AntiAim.Mode = v end)
     addStepper("Desync range (studs)", 1, 10, 1, function() return CFG.AntiAim.DesyncRange end, function(v) CFG.AntiAim.DesyncRange = v end)
     addToggle("Ghost (shows the fake pose)", function() return CFG.AntiAim.Ghost end, function(v) CFG.AntiAim.Ghost = v end)
     addToggle("Pause while shooting", function() return CFG.AntiAim.PauseOnShoot end, function(v) CFG.AntiAim.PauseOnShoot = v end)
     addStepper("Pause time (s)", 0.1, 1, 0.05, function() return CFG.AntiAim.PauseTime end, function(v) CFG.AntiAim.PauseTime = v end)
-    addStepper("Spin speed (deg/s)", 60, 1800, 60, function() return CFG.AntiAim.SpinSpeed end, function(v) CFG.AntiAim.SpinSpeed = v end)
+    addCycle("Spin direction", { "Left", "Right", "Flip" }, function() return CFG.AntiAim.SpinDir end, function(v) CFG.AntiAim.SpinDir = v end)
+    addStepper("Spin speed (deg/s)", 120, 3600, 120, function() return CFG.AntiAim.SpinSpeed end, function(v) CFG.AntiAim.SpinSpeed = v end)
     addStepper("Jitter angle (deg)", 15, 180, 15, function() return CFG.AntiAim.JitterAngle end, function(v) CFG.AntiAim.JitterAngle = v end)
     addNote("Desync, Hybrid and Lay change the position / pose other players receive; the purple ghost box shows it on your screen. Whether the game's hit detection uses that pose is untested: ask a friend to watch.")
 
