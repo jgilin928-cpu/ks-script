@@ -32,11 +32,12 @@
       * CFG.ExpectedGameId is unset (nil); the script prints game.GameId / PlaceId.
 ]]
 
-local VERSION = "1.6.0"
+local VERSION = "1.6.1"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
 local Workspace = game:GetService("Workspace")
 
 local genv = (getgenv and getgenv()) or _G
@@ -111,6 +112,8 @@ local CFG = {
         Thickness = 2,
         Dot = true,            -- centre dot
     },
+
+    Menu = { RGB = false, Scale = 1, Opacity = 0.04 }, -- RGB accent, window scale (phone), window transparency
 
     Silent = {
         HitChance = 100,       -- percent of shots that get redirected
@@ -1386,8 +1389,14 @@ local function frameUpdate(dt)
             end
         end
     end
-    if hud.fabGrad then
-        hud.fabGrad.Rotation = (os.clock() * 60) % 360
+    if hud.fabGrad and hud.headGrad and hud.winGrad then
+        local rot = (os.clock() * 60) % 360
+        hud.fabGrad.Rotation, hud.headGrad.Rotation, hud.winGrad.Rotation = rot, rot, rot
+        if hud.menuRGB ~= CFG.Menu.RGB then
+            hud.menuRGB = CFG.Menu.RGB
+            local seq = CFG.Menu.RGB and hud.seqRainbow or hud.seqNormal
+            hud.fabGrad.Color, hud.headGrad.Color, hud.winGrad.Color = seq, seq, seq
+        end
     end
 
     if State.Trigger and focused and os.clock() - lastShot >= CFG.Trigger.Delay and getLive(LocalPlayer) then
@@ -2251,15 +2260,37 @@ local function buildMenu()
     window.Position = UDim2.new(0, 62, 0.5, 0)
     window.Size = UDim2.new(0, 320, 0.92, 0)
     window.BackgroundColor3 = Color3.new(1, 1, 1) -- the gradient below supplies the colour
-    window.BackgroundTransparency = 0.04
+    window.BackgroundTransparency = CFG.Menu.Opacity
     window.BorderSizePixel = 0
     window.Visible = CFG.Start.Menu
     window.Parent = gui
     rounded(window, 14)
     gradient(window, Color3.fromRGB(28, 22, 46), Color3.fromRGB(12, 12, 18), 90)
-    local ws = makeStroke(window, COLORS.accent, 1.5)
-    ws.Transparency = 0.35
+    local ws = makeStroke(window, Color3.new(1, 1, 1), 1.5) -- coloured by the gradient below
+    ws.Transparency = 0.25
+    hud.seqNormal = ColorSequence.new(COLORS.accent, COLORS.accent2)
+    hud.seqRainbow = rainbowSequence()
+    hud.winGrad = Instance.new("UIGradient")
+    hud.winGrad.Color = hud.seqNormal
+    hud.winGrad.Parent = ws
+    local uiScale = Instance.new("UIScale")
+    uiScale.Scale = CFG.Menu.Scale
+    uiScale.Parent = window
+    hud.uiScale = uiScale
     hud.window = window
+
+    local winPos = window.Position
+    local function setWindow(v)
+        if v == window.Visible then return end
+        if v then
+            window.Position = winPos - UDim2.fromOffset(26, 0)
+            window.Visible = true
+            TweenService:Create(window, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Position = winPos }):Play()
+        else
+            window.Visible = false
+        end
+    end
+    hud.toggleWindow = function() setWindow(not window.Visible) end
 
     -- A modal button frees the cursor while the menu is open on PC games that lock the mouse.
     local modal = Instance.new("TextButton")
@@ -2271,13 +2302,14 @@ local function buildMenu()
 
     -- Header.
     local header = Instance.new("Frame")
-    header.Size = UDim2.new(1, 0, 0, 42)
-    header.BackgroundColor3 = COLORS.accent
+    header.Size = UDim2.new(1, 0, 0, 46)
+    header.BackgroundColor3 = Color3.new(1, 1, 1)
     header.BorderSizePixel = 0
     header.Parent = window
     rounded(header, 12)
-    gradient(header, COLORS.accent, COLORS.accent2, 0)
-    local title = newLabel(header, "AERO", 20, Color3.new(1, 1, 1), Enum.Font.GothamBold)
+    hud.headGrad = gradient(header, COLORS.accent, COLORS.accent2, 0)
+    local title = newLabel(header, 'AERO <font size="12" color="#E1E1FF">universal</font>', 22, Color3.new(1, 1, 1), Enum.Font.GothamBold)
+    title.RichText = true
     title.Position = UDim2.fromOffset(14, 0)
     title.Size = UDim2.new(1, -70, 1, 0)
     local ver = newLabel(header, "v" .. VERSION, 12, Color3.fromRGB(225, 225, 255), Enum.Font.Gotham, Enum.TextXAlignment.Right)
@@ -2297,14 +2329,14 @@ local function buildMenu()
     closeBtn.TextSize = 14
     closeBtn.Parent = header
     rounded(closeBtn, 8)
-    track(closeBtn.MouseButton1Click:Connect(function() window.Visible = false end))
+    track(closeBtn.MouseButton1Click:Connect(function() setWindow(false) end))
 
     -- Floating button that opens / closes the window (the only menu key on a phone).
     local fab = Instance.new("TextButton")
     fab.AnchorPoint = Vector2.new(0.5, 0)
     fab.Position = UDim2.new(0.68, 0, 0, 14) -- free spot between the avatar icon and the money bar
     fab.Size = UDim2.fromOffset(46, 46)
-    fab.BackgroundColor3 = COLORS.accent
+    fab.BackgroundColor3 = Color3.new(1, 1, 1)
     fab.TextColor3 = Color3.new(1, 1, 1)
     fab.Font = Enum.Font.GothamBold
     fab.TextSize = 13
@@ -2313,7 +2345,7 @@ local function buildMenu()
     rounded(fab, 23)
     hud.fabGrad = gradient(fab, COLORS.accent, COLORS.accent2, 45)
     makeStroke(fab, Color3.new(1, 1, 1), 1.5).Transparency = 0.4
-    track(fab.MouseButton1Click:Connect(function() window.Visible = not window.Visible end))
+    track(fab.MouseButton1Click:Connect(function() setWindow(not window.Visible) end))
 
     -- Tabs.
     local tabNames = { "ESP", "Aim", "Move", "Visual", "Misc" }
@@ -2357,7 +2389,7 @@ local function buildMenu()
 
         local page = Instance.new("ScrollingFrame")
         page.Position = UDim2.fromOffset(0, 86)
-        page.Size = UDim2.new(1, 0, 1, -86)
+        page.Size = UDim2.new(1, 0, 1, -114)
         page.BackgroundTransparency = 1
         page.BorderSizePixel = 0
         page.ScrollBarThickness = 4
@@ -2386,9 +2418,33 @@ local function buildMenu()
 
     local refreshers = {}
 
+    local footer = newLabel(window, "", 12, COLORS.sub, Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+    footer.RichText = true
+    footer.Position = UDim2.new(0, 8, 1, -26)
+    footer.Size = UDim2.new(1, -16, 0, 22)
+    refreshers[#refreshers + 1] = function()
+        local function chip(label, on)
+            return ('<font color="%s">%s</font>'):format(on and "#46C882" or "#6A6A80", label)
+        end
+        footer.Text = chip("ESP", State.ESP) .. "   " .. chip("AIM", State.Aim) .. "   " .. chip("SILENT", State.Silent)
+            .. "   " .. chip("ANTI-AIM", State.AntiAim)
+    end
+
     local function addHeader(text)
         local l = newLabel(curPage, string.upper(text), 12, COLORS.accent2, Enum.Font.GothamBold)
-        l.Size = UDim2.new(1, 0, 0, 22)
+        l.Size = UDim2.new(1, 0, 0, 24)
+        local pad = Instance.new("UIPadding")
+        pad.PaddingLeft = UDim.new(0, 10)
+        pad.Parent = l
+        local bar = Instance.new("Frame")
+        bar.AnchorPoint = Vector2.new(0, 0.5)
+        bar.Position = UDim2.new(0, -10, 0.5, 0)
+        bar.Size = UDim2.new(0, 3, 0.7, 0)
+        bar.BackgroundColor3 = Color3.new(1, 1, 1)
+        bar.BorderSizePixel = 0
+        bar.Parent = l
+        rounded(bar, 2)
+        gradient(bar, COLORS.accent, COLORS.accent2, 90)
     end
 
     local function addNote(text)
@@ -2444,10 +2500,20 @@ local function buildMenu()
         knob.Parent = pill
         rounded(knob, 8)
 
+        local built = false
         local function refresh()
             local on = get()
-            pill.BackgroundColor3 = on and COLORS.on or COLORS.off
-            knob.Position = on and UDim2.new(1, -19, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
+            local col = on and COLORS.on or COLORS.off
+            local pos = on and UDim2.new(1, -19, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
+            if built then
+                local info = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+                TweenService:Create(pill, info, { BackgroundColor3 = col }):Play()
+                TweenService:Create(knob, info, { Position = pos }):Play()
+            else
+                pill.BackgroundColor3 = col
+                knob.Position = pos
+                built = true
+            end
         end
         track(btn.MouseButton1Click:Connect(function()
             set(not get())
@@ -2490,6 +2556,21 @@ local function buildMenu()
         holder.Size = UDim2.new(1, 0, 0, ROW)
         holder.Parent = curPage
         rounded(holder, 10)
+        makeStroke(holder, COLORS.accent, 1).Transparency = 0.82
+        local barBg = Instance.new("Frame")
+        barBg.Position = UDim2.new(0, 46, 1, -7)
+        barBg.Size = UDim2.new(1, -92, 0, 3)
+        barBg.BackgroundColor3 = COLORS.off
+        barBg.BorderSizePixel = 0
+        barBg.Parent = holder
+        rounded(barBg, 2)
+        local barFill = Instance.new("Frame")
+        barFill.Size = UDim2.fromScale(0, 1)
+        barFill.BackgroundColor3 = Color3.new(1, 1, 1)
+        barFill.BorderSizePixel = 0
+        barFill.Parent = barBg
+        rounded(barFill, 2)
+        gradient(barFill, COLORS.accent, COLORS.accent2, 0)
 
         local label = newLabel(holder, "", 15, COLORS.text, Enum.Font.GothamMedium, Enum.TextXAlignment.Center)
         label.Position = UDim2.fromOffset(44, 0)
@@ -2497,6 +2578,7 @@ local function buildMenu()
 
         local function refresh()
             label.Text = ("%s: %g"):format(text, get())
+            barFill.Size = UDim2.fromScale(math.clamp((get() - min) / (max - min), 0, 1), 1)
         end
         local function nudge(delta)
             local v = math.clamp(get() + delta * step, min, max)
@@ -2541,13 +2623,16 @@ local function buildMenu()
 
     local function addAction(text, fn)
         local btn = rowButton()
-        btn.BackgroundColor3 = COLORS.accent
+        btn.BackgroundColor3 = Color3.new(1, 1, 1)
+        gradient(btn, COLORS.accent, COLORS.accent2, 0)
         local l = newLabel(btn, text, 15, Color3.new(1, 1, 1), Enum.Font.GothamBold, Enum.TextXAlignment.Center)
         l.Size = UDim2.fromScale(1, 1)
         track(btn.MouseButton1Click:Connect(function()
             local ok, err = pcall(fn)
             if not ok then
-                warn(("[Aero] %s failed: %s"):format(text, tostring(err)))
+                local msg = ("[Aero] %s failed: %s"):format(text, tostring(err))
+                warn(msg)
+                toast(string.sub(msg, 1, 200))
             end
         end))
     end
@@ -2701,6 +2786,16 @@ local function buildMenu()
     addCycle("Mode", { "Auto", "Shooter", "TowerDefense", "Generic" }, function() return CFG.Game.Mode end, setMode)
     addInfo(function() return ("Detected: %s -> %s"):format(GameInfo.Name, GameInfo.Kind) end)
     addNote("Auto picks a preset from the game name. TowerDefense shows all mobs map-wide; Shooter and Generic show players only.")
+    addHeader("Menu")
+    addToggle("RGB menu", function() return CFG.Menu.RGB end, function(v) CFG.Menu.RGB = v end)
+    addStepper("Menu size", 0.7, 1.1, 0.05, function() return CFG.Menu.Scale end, function(v)
+        CFG.Menu.Scale = v
+        uiScale.Scale = v
+    end)
+    addStepper("Menu opacity", 0, 0.6, 0.05, function() return CFG.Menu.Opacity end, function(v)
+        CFG.Menu.Opacity = v
+        window.BackgroundTransparency = v
+    end)
     addHeader("Config")
     addAction("Save config", saveConfig)
     addAction("Load config", loadConfig)
@@ -2760,8 +2855,8 @@ track(UserInputService.InputBegan:Connect(function(input, processed)
         end
     end
     if k == hk.Menu then
-        if hud.window then
-            hud.window.Visible = not hud.window.Visible
+        if hud.toggleWindow then
+            hud.toggleWindow()
         end
     elseif k == hk.Unload then
         Unload()
