@@ -29,10 +29,15 @@
       * Anti-aim: the fake pose is written after physics and undone before the next render,
         so only the replicated pose changes; a ghost box shows it on your screen. Whether a
         game's hit detection follows that pose is UNKNOWN per game and untested.
+      * Extras (jump power, gravity, item ESP, no explosion, no ads, tool values) only change
+        your own client. Tool values edits numeric attributes / NumberValues named like
+        ammo / cooldown / delay / reload / spread / recoil on the tool you hold; it helps only
+        when the game reads those values on the client, a server-side counter ignores it.
+        "Scan tool values" lists what a given gun really has.
       * CFG.ExpectedGameId is unset (nil); the script prints game.GameId / PlaceId.
 ]]
 
-local VERSION = "1.6.3"
+local VERSION = "1.7.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -69,7 +74,8 @@ local CFG = {
     },
 
     Start = { ESP = true, Aim = false, Silent = false, Speed = false, AntiAim = false, Third = false, Skin = false, Prompts = false, Menu = true,
-        Trigger = false, Bhop = false, AirSpeed = false, AirJump = false, NoClip = false, EdgeJump = false, Fov = false, Aspect = false, Fullbright = false, ViewModel = false },
+        Trigger = false, Bhop = false, AirSpeed = false, AirJump = false, NoClip = false, EdgeJump = false, Fov = false, Aspect = false, Fullbright = false, ViewModel = false,
+        Jump = false, Gravity = false, Items = false, NoExplosion = false, NoAds = false, ToolMods = false },
 
     ESP = {
         TeamCheck = true,      -- if Player.Team is nil (free-for-all) everyone counts as enemy
@@ -112,6 +118,10 @@ local CFG = {
         Thickness = 2,
         Dot = true,            -- centre dot
     },
+
+    Jump = { Power = 100 },    -- UNCALIBRATED, Humanoid.JumpPower (default 50)
+    Gravity = { Value = 100 }, -- studs/s^2, Roblox default is 196.2
+    Items = { Kind = "Both", MaxDistance = 250, Max = 30 }, -- Tools, Prompts or Both
 
     Menu = { RGB = false, Scale = 1, Opacity = 0.04 }, -- RGB accent, window scale (phone), window transparency
 
@@ -237,6 +247,12 @@ local State = {
     Aspect = CFG.Start.Aspect,
     Fullbright = CFG.Start.Fullbright,
     ViewModel = CFG.Start.ViewModel,
+    Jump = CFG.Start.Jump,
+    Gravity = CFG.Start.Gravity,
+    Items = CFG.Start.Items,
+    NoExplosion = CFG.Start.NoExplosion,
+    NoAds = CFG.Start.NoAds,
+    ToolMods = CFG.Start.ToolMods,
 }
 local conns = {}
 local unloaded = false
@@ -1718,6 +1734,365 @@ end)))
 -- ============================================================================
 -- Toggles
 -- ============================================================================
+-- ============================================================================
+-- Extras: jump power, gravity, item ESP, no explosion, no ads, tool values.
+-- Everything here only changes your own client.
+-- ============================================================================
+local Extras = {} -- exported below; the rest stays inside the do-block (Luau allows 200 locals per scope)
+do
+local jumpHum, jumpOrig
+local gravityOrig
+
+local function restoreJump()
+    if jumpHum and jumpHum.Parent and jumpOrig then
+        jumpHum.UseJumpPower = jumpOrig.use
+        jumpHum.JumpPower = jumpOrig.power
+        jumpHum.JumpHeight = jumpOrig.height
+    end
+    jumpHum, jumpOrig = nil, nil
+end
+
+local function restoreGravity()
+    if gravityOrig then
+        Workspace.Gravity = gravityOrig
+        gravityOrig = nil
+    end
+end
+
+-- Item ESP: Tools lying around and ProximityPrompt owners, tracked by events.
+local itemSet, itemConns, itemOn = {}, {}, false
+local itemGuis = {} -- [instance] = { gui, label, part }
+local itemTimer = 0
+
+local function itemAdd(d)
+    local c = d.ClassName
+    if c == "Tool" or c == "ProximityPrompt" then
+        itemSet[d] = true
+    end
+end
+
+local function setItems(on)
+    if on == itemOn then return end
+    itemOn = on
+    for _, c in ipairs(itemConns) do
+        c:Disconnect()
+    end
+    table.clear(itemConns)
+    table.clear(itemSet)
+    if on then
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            itemAdd(d)
+        end
+        itemConns[1] = Workspace.DescendantAdded:Connect(safe("ItemAdd", itemAdd))
+        itemConns[2] = Workspace.DescendantRemoving:Connect(function(d) itemSet[d] = nil end)
+    else
+        for inst, g in pairs(itemGuis) do
+            g.gui:Destroy()
+            itemGuis[inst] = nil
+        end
+    end
+end
+
+local function itemInfo(inst)
+    if inst.ClassName == "Tool" then
+        if inst.Parent and inst.Parent:FindFirstChildOfClass("Humanoid") then
+            return nil -- held by a character
+        end
+        local part = inst:FindFirstChild("Handle")
+        if not (part and part:IsA("BasePart")) then
+            part = inst:FindFirstChildWhichIsA("BasePart", true)
+        end
+        return part, inst.Name, Color3.fromRGB(255, 210, 60)
+    end
+    local p = inst.Parent
+    while p and not p:IsA("BasePart") do
+        if p == Workspace then p = nil break end
+        p = p.Parent
+    end
+    if not p then return nil end
+    local name = inst.ObjectText ~= "" and inst.ObjectText or (inst.ActionText ~= "" and inst.ActionText or p.Name)
+    return p, name, Color3.fromRGB(90, 200, 255)
+end
+
+local function itemTick(dt)
+    if State.Items ~= itemOn then
+        setItems(State.Items)
+    end
+    if not itemOn then return end
+    itemTimer = itemTimer - dt
+    if itemTimer > 0 then return end
+    itemTimer = 0.6
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local camPos = cam.CFrame.Position
+    local list = {}
+    for inst in pairs(itemSet) do
+        if not inst.Parent then
+            itemSet[inst] = nil
+        elseif CFG.Items.Kind == "Both" or (CFG.Items.Kind == "Tools") == (inst.ClassName == "Tool") then
+            local part, name, color = itemInfo(inst)
+            if part then
+                local d = (part.Position - camPos).Magnitude
+                if d <= CFG.Items.MaxDistance then
+                    list[#list + 1] = { inst, part, name, color, d }
+                end
+            end
+        end
+    end
+    table.sort(list, function(a, b) return a[5] < b[5] end)
+    local keep = {}
+    for i = 1, math.min(#list, CFG.Items.Max) do
+        local it = list[i]
+        local inst, part = it[1], it[2]
+        keep[inst] = true
+        local g = itemGuis[inst]
+        if not g then
+            local gui = Instance.new("BillboardGui")
+            gui.Adornee = part
+            gui.AlwaysOnTop = true
+            gui.Size = UDim2.fromOffset(200, 30)
+            gui.StudsOffsetWorldSpace = Vector3.new(0, 1.5, 0)
+            local label = Instance.new("TextLabel")
+            label.AnchorPoint = Vector2.new(0.5, 0.5)
+            label.Position = UDim2.fromScale(0.5, 0.5)
+            label.Size = UDim2.new(0, 0, 0, 0)
+            label.AutomaticSize = Enum.AutomaticSize.XY
+            label.BackgroundColor3 = Color3.fromRGB(12, 12, 18)
+            label.BackgroundTransparency = 0.4
+            label.BorderSizePixel = 0
+            label.Font = Enum.Font.GothamMedium
+            label.TextSize = 13
+            label.Text = ""
+            label.Parent = gui
+            roundObj(label, 6)
+            local pad = Instance.new("UIPadding")
+            pad.PaddingTop, pad.PaddingBottom = UDim.new(0, 2), UDim.new(0, 2)
+            pad.PaddingLeft, pad.PaddingRight = UDim.new(0, 6), UDim.new(0, 6)
+            pad.Parent = label
+            gui.Parent = guiRoot
+            g = { gui = gui, label = label, part = part }
+            itemGuis[inst] = g
+        end
+        if g.part ~= part then
+            g.gui.Adornee = part
+            g.part = part
+        end
+        g.label.Text = ("%s  %dm"):format(it[3], math.floor(it[5] + 0.5))
+        g.label.TextColor3 = it[4]
+    end
+    for inst, g in pairs(itemGuis) do
+        if not keep[inst] then
+            g.gui:Destroy()
+            itemGuis[inst] = nil
+        end
+    end
+end
+
+-- No explosion (visual only: the server still applies the blast).
+local expConn
+local function hideExplosion(d)
+    if d:IsA("Explosion") then
+        pcall(function() d.Visible = false end)
+    end
+end
+local function setNoExplosion(on)
+    if on and not expConn then
+        expConn = Workspace.DescendantAdded:Connect(safe("NoExplosion", hideExplosion))
+    elseif not on and expConn then
+        expConn:Disconnect()
+        expConn = nil
+    end
+end
+
+-- No ads: turns off Roblox AdGui billboards on your screen only.
+local adConn
+local adOff = setmetatable({}, { __mode = "k" })
+local function hideAd(d)
+    local ok, isAd = pcall(function() return d:IsA("AdGui") end)
+    if ok and isAd then
+        adOff[d] = true
+        pcall(function() d.Enabled = false end)
+    end
+end
+local function setNoAds(on)
+    if on and not adConn then
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            hideAd(d)
+        end
+        adConn = Workspace.DescendantAdded:Connect(safe("NoAds", hideAd))
+    elseif not on then
+        if adConn then
+            adConn:Disconnect()
+            adConn = nil
+        end
+        for d in pairs(adOff) do
+            pcall(function() d.Enabled = true end)
+            adOff[d] = nil
+        end
+    end
+end
+
+-- Tool values: edits numeric attributes / NumberValues of the tool you hold whose name
+-- says ammo (-> 999) or cooldown / delay / reload / spread / recoil / sway / kick (-> 0).
+local toolCache = {} -- [tool] = list of { inst, attr, kind, orig }
+local AMMO_WORDS = { "ammo", "clip", "magazine" }
+local ZERO_WORDS = { "cooldown", "delay", "reload", "spread", "recoil", "sway", "kick" }
+
+local function classifyValue(name)
+    local n = string.lower(name)
+    for _, w in ipairs(AMMO_WORDS) do
+        if string.find(n, w, 1, true) then return "ammo" end
+    end
+    for _, w in ipairs(ZERO_WORDS) do
+        if string.find(n, w, 1, true) then return "zero" end
+    end
+    return nil
+end
+
+local function toolEntries(tool)
+    local list = {}
+    local function attrs(inst)
+        for name, v in pairs(inst:GetAttributes()) do
+            if type(v) == "number" then
+                local k = classifyValue(name)
+                if k then
+                    list[#list + 1] = { inst = inst, attr = name, kind = k, orig = v }
+                end
+            end
+        end
+    end
+    attrs(tool)
+    for _, d in ipairs(tool:GetDescendants()) do
+        if d:IsA("NumberValue") or d:IsA("IntValue") then
+            local k = classifyValue(d.Name)
+            if k then
+                list[#list + 1] = { inst = d, kind = k, orig = d.Value }
+            end
+        end
+        attrs(d)
+    end
+    return list
+end
+
+local function applyToolMods()
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if not tool then return end
+    local list = toolCache[tool]
+    if not list then
+        list = toolEntries(tool)
+        toolCache[tool] = list
+    end
+    for _, e in ipairs(list) do
+        if e.inst.Parent then
+            local v = e.kind == "ammo" and 999 or 0
+            if e.attr then
+                if e.inst:GetAttribute(e.attr) ~= v then e.inst:SetAttribute(e.attr, v) end
+            elseif e.inst.Value ~= v then
+                e.inst.Value = v
+            end
+        end
+    end
+end
+
+local function restoreToolMods()
+    for _, list in pairs(toolCache) do
+        for _, e in ipairs(list) do
+            if e.inst.Parent then
+                if e.attr then
+                    e.inst:SetAttribute(e.attr, e.orig)
+                else
+                    e.inst.Value = e.orig
+                end
+            end
+        end
+    end
+    table.clear(toolCache)
+end
+
+local function scanToolValues()
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if not tool then
+        warn("[Aero] equip the gun first, then scan")
+        toast("[Aero] equip the gun first, then scan")
+        return
+    end
+    local lines = { ("[Aero tool values] %q"):format(tool.Name) }
+    local function add(inst, name, v)
+        if #lines < 90 then
+            local k = classifyValue(name)
+            lines[#lines + 1] = ("%s | %s = %s%s"):format(inst:GetFullName(), name, tostring(v), k and (" [" .. k .. "]") or "")
+        end
+    end
+    local function attrs(inst)
+        for name, v in pairs(inst:GetAttributes()) do
+            if type(v) == "number" or type(v) == "boolean" then add(inst, "@" .. name, v) end
+        end
+    end
+    attrs(tool)
+    for _, d in ipairs(tool:GetDescendants()) do
+        if d:IsA("NumberValue") or d:IsA("IntValue") or d:IsA("BoolValue") then
+            add(d, d.Name, d.Value)
+        end
+        attrs(d)
+    end
+    if #lines == 1 then
+        lines[2] = "no numeric values or attributes on this tool: its ammo / cooldown live in scripts or on the server"
+    end
+    local report = table.concat(lines, "\n")
+    print(report)
+    if type(setclipboard) == "function" then
+        pcall(setclipboard, report)
+    end
+    toast("[Aero] tool values: " .. (#lines - 1) .. " lines (copied if possible)")
+end
+
+local function restoreExtras()
+    restoreJump()
+    restoreGravity()
+    setItems(false)
+    setNoExplosion(false)
+    setNoAds(false)
+    restoreToolMods()
+end
+
+local extraTimer = 0
+track(RunService.Heartbeat:Connect(safe("Extras", function(dt)
+    if State.Jump then
+        local _, hum = getLive(LocalPlayer)
+        if hum then
+            if jumpHum ~= hum then
+                restoreJump()
+                jumpHum = hum
+                jumpOrig = { use = hum.UseJumpPower, power = hum.JumpPower, height = hum.JumpHeight }
+            end
+            hum.UseJumpPower = true
+            hum.JumpPower = CFG.Jump.Power
+        end
+    end
+    if State.Gravity then
+        if not gravityOrig then
+            gravityOrig = Workspace.Gravity
+        end
+        Workspace.Gravity = CFG.Gravity.Value
+    end
+    extraTimer = extraTimer - dt
+    if extraTimer <= 0 then
+        extraTimer = 0.25
+        if State.ToolMods then
+            applyToolMods()
+        end
+    end
+    itemTick(dt)
+end)))
+
+Extras.restoreJump, Extras.restoreGravity = restoreJump, restoreGravity
+Extras.setNoExplosion, Extras.setNoAds = setNoExplosion, setNoAds
+Extras.restoreToolMods, Extras.scanToolValues = restoreToolMods, scanToolValues
+Extras.restoreExtras = restoreExtras
+end
+
 local refreshMenu = function() end -- replaced once the menu exists
 
 local function toggle(name)
@@ -1740,6 +2115,21 @@ local function toggle(name)
     end
     if name == "Fullbright" and not State.Fullbright then
         restoreVisuals()
+    end
+    if name == "Jump" and not State.Jump then
+        Extras.restoreJump()
+    end
+    if name == "Gravity" and not State.Gravity then
+        Extras.restoreGravity()
+    end
+    if name == "NoExplosion" then
+        Extras.setNoExplosion(State.NoExplosion)
+    end
+    if name == "NoAds" then
+        Extras.setNoAds(State.NoAds)
+    end
+    if name == "ToolMods" and not State.ToolMods then
+        Extras.restoreToolMods()
     end
     if name == "Fov" and not State.Fov and fovOrig then
         local cam = Workspace.CurrentCamera
@@ -2734,6 +3124,10 @@ local function buildMenu()
     addAction("Apply learned", applyLearned)
     addInfo(function() return learn.status end)
     addToggle("Log remotes (console)", function() return CFG.Silent.LogRemotes end, function(v) CFG.Silent.LogRemotes = v end)
+    addHeader("Tool values")
+    addToggle("Ammo / cooldown values", function() return State.ToolMods end, stateToggle("ToolMods"))
+    addAction("Scan tool values (hold the gun)", Extras.scanToolValues)
+    addNote("Sets ammo-like values to 999 and cooldown / delay / reload / spread / recoil values to 0 on the tool you hold. Works only if the game reads them on the client.")
 
     -- Move tab
     use("Move")
@@ -2748,6 +3142,11 @@ local function buildMenu()
     addToggle("Air speed", function() return State.AirSpeed end, stateToggle("AirSpeed"))
     addStepper("Air speed value", 20, 350, 10, function() return CFG.Air.Speed end, function(v) CFG.Air.Speed = v end)
     addToggle("No-clip", function() return State.NoClip end, stateToggle("NoClip"))
+    addHeader("Jump and gravity")
+    addToggle("Jump power", function() return State.Jump end, stateToggle("Jump"))
+    addStepper("Jump power value", 20, 400, 10, function() return CFG.Jump.Power end, function(v) CFG.Jump.Power = v end)
+    addToggle("Gravity changer", function() return State.Gravity end, stateToggle("Gravity"))
+    addStepper("Gravity (normal 196)", 0, 400, 10, function() return CFG.Gravity.Value end, function(v) CFG.Gravity.Value = v end)
     addHeader("Interaction")
     addToggle("Instant prompts (E / hold)", function() return State.Prompts end, stateToggle("Prompts"))
     addStepper("Hold time (s)", 0, 1, 0.05, function() return CFG.Prompts.Hold end, function(v) CFG.Prompts.Hold = v end)
@@ -2783,6 +3182,13 @@ local function buildMenu()
     addStepper("Viewmodel X", -3, 3, 0.1, function() return CFG.ViewModel.X end, function(v) CFG.ViewModel.X = v end)
     addStepper("Viewmodel Y", -3, 3, 0.1, function() return CFG.ViewModel.Y end, function(v) CFG.ViewModel.Y = v end)
     addStepper("Viewmodel Z", -3, 3, 0.1, function() return CFG.ViewModel.Z end, function(v) CFG.ViewModel.Z = v end)
+    addHeader("Items and effects")
+    addToggle("Item visible (tools / prompts)", function() return State.Items end, stateToggle("Items"))
+    addCycle("Items", { "Both", "Tools", "Prompts" }, function() return CFG.Items.Kind end, function(v) CFG.Items.Kind = v end)
+    addStepper("Item range (studs)", 50, 1000, 50, function() return CFG.Items.MaxDistance end, function(v) CFG.Items.MaxDistance = v end)
+    addStepper("Max items shown", 5, 80, 5, function() return CFG.Items.Max end, function(v) CFG.Items.Max = v end)
+    addToggle("No explosion (visual)", function() return State.NoExplosion end, stateToggle("NoExplosion"))
+    addToggle("No ads (AdGui)", function() return State.NoAds end, stateToggle("NoAds"))
     addHeader("Skin changer (local)")
     addToggle("Skin", function() return State.Skin end, stateToggle("Skin"))
     addCycle("Color", { "Red", "Blue", "Gold", "Purple", "Green", "White", "Rainbow" },
@@ -2902,6 +3308,7 @@ Unload = function()
     restorePrompts()
     restoreNoClip()
     restoreVisuals()
+    Extras.restoreExtras()
     if fovOrig and Workspace.CurrentCamera then
         Workspace.CurrentCamera.FieldOfView = fovOrig
     end
