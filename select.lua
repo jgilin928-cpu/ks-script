@@ -34,6 +34,14 @@ local BUILTIN = {
         branch = "main",
         file = "killstreak.lua",
     },
+    {
+        name = "Chop a Tree and Grow an Egg",
+        desc = "Auto buy animals (record a purchase), auto chop trees by zone.",
+        repo = "jgilin928-cpu/ks-script",
+        branch = "main",
+        file = "chop.lua",
+        place = 86473586185495, -- start place id from the game's Roblox page
+    },
 }
 
 local list = {}
@@ -258,6 +266,13 @@ local hint = label(card, "Tap a script to load it.", 14, COLORS.text, Enum.Font.
 hint.LayoutOrder = 3
 hint.Size = UDim2.new(1, 0, 0, 20)
 
+-- the entry made for this game goes first
+table.sort(list, function(a, b)
+    local am, bm = a.place == game.PlaceId, b.place == game.PlaceId
+    if am ~= bm then return am end
+    return false
+end)
+
 local buttons = {}
 local busy = false
 
@@ -344,7 +359,8 @@ for i, s in ipairs(list) do
     bs.Thickness = 1
     bs.Parent = b
 
-    local name = label(b, s.name, 17, COLORS.text, Enum.Font.GothamBold)
+    local tag = (s.place and s.place == game.PlaceId) and '  <font size="11" color="#6EEBA0">THIS GAME</font>' or ""
+    local name = label(b, s.name .. tag, 17, COLORS.text, Enum.Font.GothamBold)
     name.Position = UDim2.fromOffset(14, 8)
     name.Size = UDim2.new(1, -90, 0, 22)
     name.TextWrapped = false
