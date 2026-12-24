@@ -37,7 +37,7 @@
       * CFG.ExpectedGameId is unset (nil); the script prints game.GameId / PlaceId.
 ]]
 
-local VERSION = "1.8.1"
+local VERSION = "1.9.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -564,9 +564,9 @@ local function createEntry(key, char, root, name)
         local h = Instance.new("Highlight")
         h.Adornee = char
         h.FillColor = color
-        h.FillTransparency = 0.55
-        h.OutlineColor = Color3.new(1, 1, 1)
-        h.OutlineTransparency = 0.1
+        h.FillTransparency = 0.72
+        h.OutlineColor = color:Lerp(Color3.new(1, 1, 1), 0.4)
+        h.OutlineTransparency = 0
         h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
         h.Parent = guiRoot
         e.highlight = h
@@ -585,6 +585,9 @@ local function createEntry(key, char, root, name)
         frame.Size = UDim2.fromScale(1, 1)
         frame.Parent = gui
         if CFG.ESP.Style == "Box" then
+            frame.BackgroundColor3 = color
+            frame.BackgroundTransparency = 0.9 -- soft tinted fill inside the box
+            e.fills[#e.fills + 1] = frame
             e.strokes[#e.strokes + 1] = makeStroke(frame, color, 2)
         else
             addCorners(frame, e.fills)
@@ -599,6 +602,7 @@ local function createEntry(key, char, root, name)
         barBg.Visible = false
         barBg.Parent = frame
         roundObj(barBg, 2)
+        makeStroke(barBg, Color3.new(0, 0, 0), 1).Transparency = 0.3
         local fill = Instance.new("Frame")
         fill.BackgroundColor3 = Color3.fromRGB(0, 255, 0)
         fill.BorderSizePixel = 0
@@ -625,7 +629,7 @@ local function createEntry(key, char, root, name)
         label.Size = UDim2.new(0, 0, 0, 0)
         label.AutomaticSize = Enum.AutomaticSize.XY
         label.BackgroundColor3 = Color3.fromRGB(12, 12, 18)
-        label.BackgroundTransparency = 0.4
+        label.BackgroundTransparency = 0.3
         label.BorderSizePixel = 0
         label.RichText = true
         label.TextColor3 = Color3.new(1, 1, 1)
@@ -651,8 +655,11 @@ local function createEntry(key, char, root, name)
         t.AnchorPoint = Vector2.new(0.5, 0.5)
         t.BorderSizePixel = 0
         t.BackgroundColor3 = color
-        t.BackgroundTransparency = 0.25
+        t.BackgroundTransparency = 0
         t.Size = UDim2.fromOffset(0, 1.5)
+        local tg = Instance.new("UIGradient") -- fades out towards you, solid at the target
+        tg.Transparency = NumberSequence.new(0.9, 0.05)
+        tg.Parent = t
         t.Visible = false
         t.Parent = getOverlay()
         e.tracer = t
@@ -672,7 +679,10 @@ end
 local function paintEntry(e, color)
     if e.lastColor == color then return end
     e.lastColor = color
-    if e.highlight then e.highlight.FillColor = color end
+    if e.highlight then
+        e.highlight.FillColor = color
+        e.highlight.OutlineColor = color:Lerp(Color3.new(1, 1, 1), 0.4)
+    end
     for _, s in ipairs(e.strokes) do s.Color = color end
     for _, f in ipairs(e.fills) do f.BackgroundColor3 = color end
 end
@@ -2268,6 +2278,7 @@ do
     -- ---------------------------------------------------------------- models
     local MODELS = { "Default", "Anime-style", "Robot", "Ghost", "Golem", "Mummy", "King", "Custom RGB" }
     local orig, added, rgbParts = {}, {}, {}
+    local rgbFx = {}
 
     local function paint(part, color, material, transp)
         if not orig[part] then
@@ -2343,10 +2354,155 @@ do
         for _, p in ipairs(added) do
             pcall(function() p:Destroy() end)
         end
-        orig, added, rgbParts = {}, {}, {}
+        orig, added, rgbParts, rgbFx = {}, {}, {}, {}
     end
 
     local BALL, BLOCK = Enum.PartType.Ball, nil
+    -- Extra detail for every model: glow, sparkles and small parts (all client-side).
+    local function addFx(part, color, rate)
+        local pe = Instance.new("ParticleEmitter")
+        pe.Color = ColorSequence.new(color)
+        pe.Rate = rate
+        pe.Lifetime = NumberRange.new(0.8, 1.4)
+        pe.Speed = NumberRange.new(1, 3)
+        pe.SpreadAngle = Vector2.new(180, 180)
+        pe.Size = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.35), NumberSequenceKeypoint.new(1, 0) })
+        pe.Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0.2), NumberSequenceKeypoint.new(1, 1) })
+        pe.LightEmission = 1
+        pe.Parent = part
+        added[#added + 1] = pe
+        return pe
+    end
+
+    local function addGlow(part, color, brightness, range)
+        local l = Instance.new("PointLight")
+        l.Color = color
+        l.Brightness = brightness
+        l.Range = range
+        l.Parent = part
+        added[#added + 1] = l
+        return l
+    end
+
+    local function decorate(name, char, head, torso)
+        local hs = head and head.Size or Vector3.new(2, 1, 1)
+        local ts = torso and torso.Size or Vector3.new(2, 2, 1)
+        local dark = Enum.Material.SmoothPlastic
+        if name == "Anime-style" then
+            local blue = Color3.fromRGB(80, 170, 255)
+            if head then
+                addPart(head, "Part", Vector3.new(hs.X * 1.05, hs.Y * 0.9, hs.Z * 0.5), CFrame.new(0, hs.Y * 0.05, hs.Z * 0.55), blue)
+                for _, sx in ipairs({ -1, 1 }) do
+                    addPart(head, "Part", Vector3.new(hs.X * 0.18, hs.Y * 1.2, hs.Z * 0.3), CFrame.new(sx * hs.X * 0.58, -hs.Y * 0.2, -hs.Z * 0.1), blue)
+                    addPart(head, "Part", Vector3.new(hs.X * 0.11, hs.Y * 0.2, 0.1), CFrame.new(sx * hs.X * 0.2, 0, -hs.Z * 0.53), Color3.fromRGB(30, 60, 200), nil, BALL)
+                    addPart(head, "Part", Vector3.new(hs.X * 0.16, hs.Y * 0.08, 0.05), CFrame.new(sx * hs.X * 0.32, -hs.Y * 0.18, -hs.Z * 0.5), Color3.fromRGB(255, 130, 160))
+                end
+            end
+            if torso then
+                addPart(torso, "Part", Vector3.new(ts.X * 1.08, 0.35, ts.Z * 1.1), CFrame.new(0, ts.Y * 0.45, 0), Color3.fromRGB(255, 70, 110), Enum.Material.Fabric)
+                addFx(torso, blue, 6)
+                addGlow(torso, blue, 1.5, 12)
+            end
+        elseif name == "Robot" then
+            local cyan = Color3.fromRGB(0, 230, 255)
+            for _, p in ipairs(bodyParts(char)) do
+                if p ~= head and p ~= torso and (string.find(p.Name, "Arm", 1, true) or string.find(p.Name, "Leg", 1, true)) then
+                    local sz = p.Size
+                    addPart(p, "Part", Vector3.new(sz.X * 1.06, 0.12, sz.Z * 1.06), CFrame.new(0, -sz.Y * 0.1, 0), cyan)
+                end
+            end
+            for _, n in ipairs({ { "RightUpperArm", "Right Arm" }, { "LeftUpperArm", "Left Arm" } }) do
+                local arm = first(char, n[1], n[2])
+                if arm then
+                    addPart(arm, "Part", Vector3.new(1.5, 1.5, 1.5), CFrame.new(0, arm.Size.Y * 0.5, 0), Color3.fromRGB(110, 118, 132), Enum.Material.Metal, BALL)
+                end
+            end
+            if torso then
+                addPart(torso, "Part", Vector3.new(ts.X * 0.7, ts.Y * 0.8, 0.5), CFrame.new(0, 0, ts.Z * 0.5 + 0.25), Color3.fromRGB(70, 74, 84), Enum.Material.Metal)
+                for _, sx in ipairs({ -0.2, 0.2 }) do
+                    addPart(torso, "Part", Vector3.new(0.4, 0.4, 0.4), CFrame.new(ts.X * sx, -ts.Y * 0.45, ts.Z * 0.5 + 0.25), cyan, nil, BALL)
+                end
+                addFx(torso, cyan, 5)
+                addGlow(torso, cyan, 1.5, 12)
+            end
+        elseif name == "Ghost" then
+            if head then
+                for _, sx in ipairs({ -1, 1 }) do
+                    addPart(head, "Part", Vector3.new(hs.X * 0.2, hs.Y * 0.3, 0.1), CFrame.new(sx * hs.X * 0.2, hs.Y * 0.05, -hs.Z * 0.5), Color3.fromRGB(10, 10, 20), dark, BALL)
+                end
+                addPart(head, "Part", Vector3.new(hs.X * 0.25, hs.Y * 0.25, 0.1), CFrame.new(0, -hs.Y * 0.25, -hs.Z * 0.5), Color3.fromRGB(10, 10, 20), dark, BALL)
+            end
+            if torso then
+                addFx(torso, Color3.fromRGB(190, 225, 255), 10)
+                addGlow(torso, Color3.fromRGB(150, 200, 255), 1.5, 14)
+            end
+        elseif name == "Golem" then
+            local lava = Color3.fromRGB(255, 120, 30)
+            local stone = Color3.fromRGB(80, 80, 86)
+            if torso then
+                for _, c in ipairs({ { -0.3, 0.2, 15 }, { 0.25, -0.1, -20 }, { 0, -0.45, 5 } }) do
+                    addPart(torso, "Part", Vector3.new(0.12, ts.Y * 0.6, 0.05), CFrame.new(ts.X * c[1], ts.Y * c[2], -ts.Z * 0.5 - 0.03) * CFrame.Angles(0, 0, math.rad(c[3])), lava)
+                end
+                for _, sx in ipairs({ -0.3, 0, 0.3 }) do
+                    addPart(torso, "Part", Vector3.new(0.3, ts.Y * 0.5, 0.3), CFrame.new(ts.X * sx, ts.Y * 0.35, ts.Z * 0.5 + 0.2) * CFrame.Angles(math.rad(25), 0, 0), stone, Enum.Material.Slate)
+                end
+                addFx(torso, lava, 5)
+                addGlow(torso, lava, 1.8, 12)
+            end
+            for _, n in ipairs({ { "RightHand", "Right Arm" }, { "LeftHand", "Left Arm" } }) do
+                local hand = first(char, n[1], n[2])
+                if hand then
+                    local y = string.find(hand.Name, "Hand", 1, true) and 0 or -hand.Size.Y * 0.5
+                    addPart(hand, "Part", Vector3.new(1.4, 1.4, 1.4), CFrame.new(0, y, 0), Color3.fromRGB(105, 105, 110), Enum.Material.Slate, BALL)
+                end
+            end
+        elseif name == "Mummy" then
+            local green = Color3.fromRGB(80, 255, 120)
+            if head then
+                for _, sx in ipairs({ -1, 1 }) do
+                    addPart(head, "Part", Vector3.new(hs.X * 0.14, hs.Y * 0.12, 0.1), CFrame.new(sx * hs.X * 0.2, hs.Y * 0.1, -hs.Z * 0.52), green, nil, BALL)
+                end
+            end
+            for _, n in ipairs({ { "RightLowerArm", "Right Arm" }, { "LeftLowerArm", "Left Arm" } }) do
+                local arm = first(char, n[1], n[2])
+                if arm then
+                    local sz = arm.Size
+                    addPart(arm, "Part", Vector3.new(sz.X * 0.5, 1.0, 0.05), CFrame.new(sz.X * 0.55, -sz.Y * 0.5 - 0.3, 0) * CFrame.Angles(0, 0, math.rad(8)), Color3.fromRGB(190, 165, 115), Enum.Material.Fabric)
+                end
+            end
+            if torso then
+                addFx(torso, Color3.fromRGB(200, 175, 125), 3)
+                addGlow(torso, green, 0.6, 8)
+            end
+        elseif name == "King" then
+            local gold = Color3.fromRGB(255, 200, 50)
+            for _, n in ipairs({ { "RightUpperArm", "Right Arm" }, { "LeftUpperArm", "Left Arm" } }) do
+                local arm = first(char, n[1], n[2])
+                if arm then
+                    addPart(arm, "Part", Vector3.new(0.95, 0.95, 0.95), CFrame.new(0, arm.Size.Y * 0.5, 0), gold, Enum.Material.Metal, BALL)
+                end
+            end
+            if torso then
+                addPart(torso, "Part", Vector3.new(ts.X * 1.25, 0.5, ts.Z * 1.4), CFrame.new(0, ts.Y * 0.45, 0), Color3.fromRGB(240, 240, 240), Enum.Material.Fabric)
+                for _, y in ipairs({ 0.3, 0, -0.3 }) do
+                    addPart(torso, "Part", Vector3.new(0.18, 0.18, 0.18), CFrame.new(0, ts.Y * y, -ts.Z * 0.5 - 0.03), gold, Enum.Material.Metal, BALL)
+                end
+                addFx(torso, gold, 4)
+            end
+            local hand = first(char, "RightHand", "Right Arm")
+            if hand then
+                local y = string.find(hand.Name, "Hand", 1, true) and 0 or -hand.Size.Y * 0.5
+                addPart(hand, "Part", Vector3.new(0.15, 4.2, 0.15), CFrame.new(0, y, -0.7), gold, Enum.Material.Metal)
+                addPart(hand, "Part", Vector3.new(0.7, 0.7, 0.7), CFrame.new(0, y + 2.3, -0.7), Color3.fromRGB(220, 30, 60), nil, BALL)
+            end
+        elseif name == "Custom RGB" then
+            if torso then
+                rgbFx[#rgbFx + 1] = addFx(torso, Color3.new(1, 0, 0), 12)
+                rgbFx[#rgbFx + 1] = addGlow(torso, Color3.new(1, 0, 0), 2, 16)
+            end
+        end
+    end
+
     local function applyModel(name)
         local char = LocalPlayer.Character
         if not char or name == "Default" then return end
@@ -2457,6 +2613,7 @@ do
                 rgbParts[#rgbParts + 1] = p
             end
         end
+        decorate(name, char, head, torso)
     end
 
     function New.setModel(name)
@@ -2466,7 +2623,7 @@ do
     end
 
     track(LocalPlayer.CharacterAdded:Connect(function()
-        orig, added, rgbParts = {}, {}, {} -- the old character is gone with its parts
+        orig, added, rgbParts, rgbFx = {}, {}, {}, {} -- the old character is gone with its parts
         task.delay(0.8, function()
             if not unloaded and CFG.Model.Name ~= "Default" then
                 pcall(applyModel, CFG.Model.Name)
@@ -2567,6 +2724,12 @@ do
 
         if #rgbParts > 0 then
             rgbT = rgbT + dt * 0.5
+            local fxCol = Color3.fromHSV(rgbT % 1, 1, 1)
+            for _, o in ipairs(rgbFx) do
+                if o.Parent then
+                    if o:IsA("PointLight") then o.Color = fxCol else o.Color = ColorSequence.new(fxCol) end
+                end
+            end
             for i, p in ipairs(rgbParts) do
                 if p.Parent then
                     p.Color = Color3.fromHSV((rgbT + i * 0.07) % 1, 1, 1)
@@ -3242,6 +3405,13 @@ local function buildMenu()
     closeBtn.Parent = header
     rounded(closeBtn, 8)
     track(closeBtn.MouseButton1Click:Connect(function() setWindow(false) end))
+    local headLine = Instance.new("Frame") -- thin accent line under the header
+    headLine.Position = UDim2.new(0, 14, 0, 46)
+    headLine.Size = UDim2.new(1, -28, 0, 2)
+    headLine.BackgroundColor3 = Color3.new(1, 1, 1)
+    headLine.BorderSizePixel = 0
+    headLine.Parent = window
+    gradient(headLine, COLORS.accent, COLORS.accent2, 0)
 
     -- Floating button that opens / closes the window (the only menu key on a phone).
     local fab = Instance.new("TextButton")
@@ -3272,14 +3442,15 @@ local function buildMenu()
     tabLayout.SortOrder = Enum.SortOrder.LayoutOrder
     tabLayout.Parent = tabBar
 
-    local pages, tabBtns = {}, {}
+    local pages, tabBtns, tabGrads = {}, {}, {}
     local function selectTab(name)
         for n, p in pairs(pages) do
             p.Visible = (n == name)
         end
         for n, b in pairs(tabBtns) do
-            b.BackgroundColor3 = (n == name) and COLORS.accent or COLORS.row
+            b.BackgroundColor3 = (n == name) and Color3.new(1, 1, 1) or COLORS.row -- white lets the gradient show its colours
             b.TextColor3 = (n == name) and Color3.new(1, 1, 1) or COLORS.sub
+            tabGrads[n].Enabled = (n == name)
         end
     end
 
@@ -3296,6 +3467,8 @@ local function buildMenu()
         b.AutoButtonColor = false
         b.Parent = tabBar
         rounded(b, 8)
+        tabGrads[name] = gradient(b, COLORS.accent, COLORS.accent2, 0)
+        tabGrads[name].Enabled = false
         tabBtns[name] = b
         track(b.MouseButton1Click:Connect(function() selectTab(name) end))
 
@@ -3339,7 +3512,8 @@ local function buildMenu()
             return ('<font color="%s">%s</font>'):format(on and "#46C882" or "#6A6A80", label)
         end
         footer.Text = chip("ESP", State.ESP) .. "   " .. chip("AIM", State.Aim) .. "   " .. chip("SILENT", State.Silent)
-            .. "   " .. chip("ANTI-AIM", State.AntiAim)
+            .. "   " .. chip("ANTI-AIM", State.AntiAim) .. "   " .. chip("RAPID", State.Rapid)
+            .. "   " .. chip("FLY", State.Fly)
     end
 
     local function addHeader(text)
@@ -3417,13 +3591,20 @@ local function buildMenu()
             local on = get()
             local col = on and COLORS.on or COLORS.off
             local pos = on and UDim2.new(1, -19, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
+            local rowCol = on and COLORS.row:Lerp(COLORS.accent, 0.22) or COLORS.row -- enabled rows glow in the theme colour
+            local strokeTr = on and 0.4 or 0.82
+            local st = btn:FindFirstChildOfClass("UIStroke")
             if built then
                 local info = TweenInfo.new(0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
                 TweenService:Create(pill, info, { BackgroundColor3 = col }):Play()
                 TweenService:Create(knob, info, { Position = pos }):Play()
+                TweenService:Create(btn, info, { BackgroundColor3 = rowCol }):Play()
+                if st then TweenService:Create(st, info, { Transparency = strokeTr }):Play() end
             else
                 pill.BackgroundColor3 = col
                 knob.Position = pos
+                btn.BackgroundColor3 = rowCol
+                if st then st.Transparency = strokeTr end
                 built = true
             end
         end
