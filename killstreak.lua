@@ -37,7 +37,7 @@
       * CFG.ExpectedGameId is unset (nil); the script prints game.GameId / PlaceId.
 ]]
 
-local VERSION = "1.7.0"
+local VERSION = "1.8.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -1014,6 +1014,10 @@ local function rayOrigin(method, ...)
     return typeof(ray) == "Ray" and ray.Origin or nil
 end
 
+local wallParams = RaycastParams.new() -- Wallbang: shots only "see" characters, walls are skipped
+wallParams.FilterType = Enum.RaycastFilterType.Include
+local wallChars = {}
+
 local function hookImpl(old, self, ...)
     local method = getnamecallmethod()
     if unloaded or inOwn then
@@ -1027,16 +1031,32 @@ local function hookImpl(old, self, ...)
                     learnBump("Raycast")
                 end
             end
-            if State.Silent and CFG.Silent.Raycast and silentTarget
-                and math.random(1, 100) <= CFG.Silent.HitChance then
-                local target = silentTarget.pos
+            local redirect = State.Silent and CFG.Silent.Raycast and silentTarget
+                and math.random(1, 100) <= CFG.Silent.HitChance
+            local wall = State.Wallbang
+            if redirect or wall then
+                local target = redirect and silentTarget.pos or nil
                 if method == "Raycast" then
                     local origin, direction = ...
                     if typeof(origin) == "Vector3" and typeof(direction) == "Vector3"
-                        and direction.Magnitude > 0 and (target - origin).Magnitude > 0.001 and nearShooter(origin) then
-                        return old(self, origin, (target - origin).Unit * direction.Magnitude, select(3, ...))
+                        and direction.Magnitude > 0 and nearShooter(origin) then
+                        local dir = direction
+                        if target and (target - origin).Magnitude > 0.001 then
+                            dir = (target - origin).Unit * direction.Magnitude
+                        end
+                        local params = wall and wallParams or select(3, ...)
+                        return old(self, origin, dir, params)
                     end
-                else
+                elseif method == "FindPartOnRayWithWhitelist" and wall then
+                    local ray = ...
+                    if typeof(ray) == "Ray" and nearShooter(ray.Origin) then
+                        local r = ray
+                        if target and (target - ray.Origin).Magnitude > 0.001 then
+                            r = Ray.new(ray.Origin, (target - ray.Origin).Unit * ray.Direction.Magnitude)
+                        end
+                        return old(self, r, wallChars, select(3, ...))
+                    end
+                elseif redirect then
                     local ray = ...
                     if typeof(ray) == "Ray" and (target - ray.Origin).Magnitude > 0.001 and nearShooter(ray.Origin) then
                         local aimed = Ray.new(ray.Origin, (target - ray.Origin).Unit * ray.Direction.Magnitude)
@@ -1578,6 +1598,16 @@ track(RunService.Heartbeat:Connect(safe("Movement", function(dt)
         local cfg = CFG.AntiAim
         local realCF = root.CFrame
         local pos, rot = realCF.Position, realCF.Rotation
+        local visible = cfg.Visible
+        if visible then
+            -- Visible mode: the body really spins on your screen (no undo), the camera is
+            -- not touched. Rotation is rebuilt from the camera yaw each frame so it never drifts.
+            local cam = Workspace.CurrentCamera
+            local look = cam and cam.CFrame.LookVector or Vector3.new(0, 0, -1)
+            local flat = Vector3.new(look.X, 0, look.Z)
+            if flat.Magnitude < 0.01 then flat = Vector3.new(0, 0, -1) end
+            rot = CFrame.lookAt(Vector3.zero, flat.Unit)
+        end
         local mode = cfg.Mode
         local newRot, offset = rot, Vector3.zero
         local dir = 1
@@ -1615,13 +1645,19 @@ track(RunService.Heartbeat:Connect(safe("Movement", function(dt)
             local t = os.clock() * 7
             newRot = CFrame.Angles(0, math.rad(aaYaw), 0) * CFrame.Angles(math.rad(14 * math.sin(t)), 0, math.rad(14 * math.cos(t)))
         else -- Lay: face-down pose, hitbox much lower and flatter
-            newRot = rot * CFrame.Angles(math.rad(-90), 0, 0)
+            newRot = rot * CFrame.Angles(math.rad(visible and -80 or -90), 0, 0)
             offset = Vector3.new(0, -1.5, 0)
         end
-        aaRoot, aaRealRot, aaOffset = root, rot, offset
-        local fake = CFrame.new(pos + offset) * newRot
-        root.CFrame = fake
-        ghostSet(fake)
+        if visible then
+            offset = Vector3.zero
+            root.CFrame = CFrame.new(pos) * newRot
+            if aaGhost then aaGhost.Parent = nil end
+        else
+            aaRoot, aaRealRot, aaOffset = root, rot, offset
+            local fake = CFrame.new(pos + offset) * newRot
+            root.CFrame = fake
+            ghostSet(fake)
+        end
     end
 end)))
 
@@ -2079,7 +2115,7 @@ track(RunService.Heartbeat:Connect(safe("Extras", function(dt)
     end
     extraTimer = extraTimer - dt
     if extraTimer <= 0 then
-        extraTimer = 0.25
+        extraTimer = 0.05
         if State.ToolMods then
             applyToolMods()
         end
@@ -2091,6 +2127,401 @@ Extras.restoreJump, Extras.restoreGravity = restoreJump, restoreGravity
 Extras.setNoExplosion, Extras.setNoAds = setNoExplosion, setNoAds
 Extras.restoreToolMods, Extras.scanToolValues = restoreToolMods, scanToolValues
 Extras.restoreExtras = restoreExtras
+end
+
+-- ============================================================================
+-- v1.8: Fly, rapid fire, wallbang list, telekill / masskill, local character models.
+-- Wrapped in a do-block (Luau allows 200 locals per scope); exported through `New`.
+-- ============================================================================
+local New = {}
+do
+    State.Rapid, State.Fly, State.Wallbang, State.Telekill, State.Masskill = false, false, false, false, false
+    CFG.Rapid = { Rate = 12 }
+    CFG.Fly = { Speed = 60 }
+    CFG.Kill = { Distance = 3, Rate = 10, Switch = 0.2 }
+    CFG.Model = { Name = "Default" }
+    if CFG.AntiAim.Visible == nil then
+        CFG.AntiAim.Visible = true
+    end
+
+    local fireHeld, upHeld, downHeld = false, false, false
+    local fireAcc, killAcc, switchAcc, massIdx = 0, 0, 0, 0
+    local killStart = nil
+    local wallTimer = 0
+    local rgbT = 0
+    local controls, fireBtn, upBtn, downBtn
+
+    local function equippedTool()
+        local char = LocalPlayer.Character
+        return char and char:FindFirstChildOfClass("Tool")
+    end
+
+    local function activate()
+        local tool = equippedTool()
+        if tool then
+            pcall(function() tool:Activate() end)
+        end
+    end
+
+    -- Touch buttons (FIRE for rapid fire, UP / DOWN for fly); hold to use.
+    local function makeButton(text, pos, onChange)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(78, 78)
+        b.Position = pos
+        b.AnchorPoint = Vector2.new(1, 1)
+        b.BackgroundColor3 = Color3.fromRGB(20, 20, 30)
+        b.BackgroundTransparency = 0.25
+        b.Text = text
+        b.TextColor3 = Color3.new(1, 1, 1)
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 18
+        b.AutoButtonColor = false
+        b.Visible = false
+        b.Parent = controls
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(1, 0)
+        c.Parent = b
+        local st = Instance.new("UIStroke")
+        st.Color = Color3.fromRGB(130, 100, 255)
+        st.Thickness = 2
+        st.Parent = b
+        track(b.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+                onChange(true)
+            end
+        end))
+        track(b.InputEnded:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.Touch or input.UserInputType == Enum.UserInputType.MouseButton1 then
+                onChange(false)
+            end
+        end))
+        return b
+    end
+
+    pcall(function()
+        controls = Instance.new("ScreenGui")
+        controls.Name = "AeroKSControls"
+        controls.ResetOnSpawn = false
+        controls.IgnoreGuiInset = true
+        controls.DisplayOrder = 50
+        controls.Parent = guiRoot.Parent
+        fireBtn = makeButton("FIRE", UDim2.new(1, -110, 1, -150), function(v) fireHeld = v end)
+        upBtn = makeButton("UP", UDim2.new(1, -20, 1, -250), function(v) upHeld = v end)
+        downBtn = makeButton("DOWN", UDim2.new(1, -20, 1, -160), function(v) downHeld = v end)
+    end)
+
+    local function enemies()
+        local list = {}
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer then
+                local char, _, root = getLive(plr)
+                if char and isEnemy(plr, CFG.Aim.TeamCheck) then
+                    list[#list + 1] = { char = char, root = root }
+                end
+            end
+        end
+        if CFG.Aim.NPCs then
+            for _, model in ipairs(npcList) do
+                local char, _, root = getLiveChar(model)
+                if char then
+                    list[#list + 1] = { char = char, root = root }
+                end
+            end
+        end
+        return list
+    end
+
+    local function refreshWall()
+        local list = {}
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr.Character then
+                list[#list + 1] = plr.Character
+            end
+        end
+        for _, m in ipairs(npcList) do
+            list[#list + 1] = m
+        end
+        wallChars = list
+        wallParams.FilterDescendantsInstances = list
+    end
+
+    -- ---------------------------------------------------------------- models
+    local MODELS = { "Default", "Anime-style", "Robot", "Ghost", "Golem", "Custom RGB" }
+    local orig, added, rgbParts = {}, {}, {}
+
+    local function paint(part, color, material, transp)
+        if not orig[part] then
+            orig[part] = { part.Color, part.Material, part.Transparency }
+        end
+        part.Color = color
+        if material then part.Material = material end
+        if transp then part.Transparency = transp end
+    end
+
+    local function hideAccessories(char)
+        for _, d in ipairs(char:GetDescendants()) do
+            if d:IsA("Accessory") then
+                for _, p in ipairs(d:GetDescendants()) do
+                    if p:IsA("BasePart") then
+                        if not orig[p] then
+                            orig[p] = { p.Color, p.Material, p.Transparency }
+                        end
+                        p.Transparency = 1
+                    end
+                end
+            end
+        end
+    end
+
+    local function addPart(base, class, size, cf, color, material, shape)
+        local p = Instance.new(class)
+        p.Size = size
+        p.Color = color
+        p.Material = material or Enum.Material.Neon
+        if shape then p.Shape = shape end
+        p.Massless = true
+        p.CanCollide = false
+        p.CanQuery = false
+        p.CanTouch = false
+        p.CastShadow = false
+        p.CFrame = base.CFrame * cf
+        local w = Instance.new("WeldConstraint")
+        w.Part0 = base
+        w.Part1 = p
+        w.Parent = p
+        p.Parent = base.Parent
+        added[#added + 1] = p
+        return p
+    end
+
+    local function first(char, ...)
+        for _, n in ipairs({ ... }) do
+            local p = char:FindFirstChild(n)
+            if p and p:IsA("BasePart") then return p end
+        end
+        return nil
+    end
+
+    local function bodyParts(char)
+        local list = {}
+        for _, p in ipairs(char:GetChildren()) do
+            if p:IsA("BasePart") and p.Name ~= "HumanoidRootPart" then
+                list[#list + 1] = p
+            end
+        end
+        return list
+    end
+
+    local function clearModel()
+        for part, o in pairs(orig) do
+            if part.Parent then
+                pcall(function()
+                    part.Color, part.Material, part.Transparency = o[1], o[2], o[3]
+                end)
+            end
+        end
+        for _, p in ipairs(added) do
+            pcall(function() p:Destroy() end)
+        end
+        orig, added, rgbParts = {}, {}, {}
+    end
+
+    local BALL, BLOCK = Enum.PartType.Ball, nil
+    local function applyModel(name)
+        local char = LocalPlayer.Character
+        if not char or name == "Default" then return end
+        local head = first(char, "Head")
+        local torso = first(char, "UpperTorso", "Torso")
+        local parts = bodyParts(char)
+        if name == "Anime-style" then
+            hideAccessories(char)
+            local skin, navy = Color3.fromRGB(255, 224, 189), Color3.fromRGB(28, 36, 90)
+            for _, p in ipairs(parts) do
+                paint(p, (p == head) and skin or navy, Enum.Material.SmoothPlastic, 0)
+            end
+            if head then
+                local s = head.Size
+                local blue, glow = Color3.fromRGB(80, 170, 255), Color3.fromRGB(255, 255, 255)
+                addPart(head, "Part", Vector3.new(s.X * 1.1, s.Y * 0.45, s.Z * 1.1), CFrame.new(0, s.Y * 0.5, 0), blue)
+                addPart(head, "Part", Vector3.new(s.X * 0.25, s.Y * 0.8, s.X * 0.25), CFrame.new(0, s.Y * 1.0, 0), blue)
+                addPart(head, "Part", Vector3.new(s.X * 0.25, s.Y * 0.7, s.X * 0.25), CFrame.new(s.X * 0.35, s.Y * 0.85, 0) * CFrame.Angles(0, 0, math.rad(-25)), blue)
+                addPart(head, "Part", Vector3.new(s.X * 0.25, s.Y * 0.7, s.X * 0.25), CFrame.new(-s.X * 0.35, s.Y * 0.85, 0) * CFrame.Angles(0, 0, math.rad(25)), blue)
+                addPart(head, "Part", Vector3.new(s.X * 0.22, s.Y * 0.3, 0.1), CFrame.new(s.X * 0.2, 0, -s.Z * 0.5), glow, nil, BALL)
+                addPart(head, "Part", Vector3.new(s.X * 0.22, s.Y * 0.3, 0.1), CFrame.new(-s.X * 0.2, 0, -s.Z * 0.5), glow, nil, BALL)
+            end
+        elseif name == "Robot" then
+            hideAccessories(char)
+            for _, p in ipairs(parts) do
+                paint(p, Color3.fromRGB(160, 170, 185), Enum.Material.Metal, 0)
+            end
+            if head then
+                local s = head.Size
+                addPart(head, "Part", Vector3.new(s.X * 0.9, s.Y * 0.3, 0.1), CFrame.new(0, s.Y * 0.05, -s.Z * 0.5), Color3.fromRGB(0, 230, 255))
+                addPart(head, "Part", Vector3.new(0.1, s.Y * 0.5, 0.1), CFrame.new(0, s.Y * 0.75, 0), Color3.fromRGB(120, 125, 135), Enum.Material.Metal)
+                addPart(head, "Part", Vector3.new(s.X * 0.2, s.X * 0.2, s.X * 0.2), CFrame.new(0, s.Y * 1.05, 0), Color3.fromRGB(255, 40, 40), nil, BALL)
+            end
+            if torso then
+                addPart(torso, "Part", Vector3.new(0.5, 0.5, 0.15), CFrame.new(0, 0.3, -torso.Size.Z * 0.5), Color3.fromRGB(0, 230, 255), nil, BALL)
+            end
+        elseif name == "Ghost" then
+            hideAccessories(char)
+            for _, p in ipairs(parts) do
+                paint(p, Color3.fromRGB(200, 230, 255), Enum.Material.ForceField, 0.35)
+            end
+        elseif name == "Golem" then
+            hideAccessories(char)
+            for _, p in ipairs(parts) do
+                paint(p, (p == head) and Color3.fromRGB(70, 70, 76) or Color3.fromRGB(95, 95, 100), Enum.Material.Slate, 0)
+            end
+            for _, n in ipairs({ { "RightUpperArm", "Right Arm" }, { "LeftUpperArm", "Left Arm" } }) do
+                local arm = first(char, n[1], n[2])
+                if arm then
+                    addPart(arm, "Part", Vector3.new(1.7, 1.7, 1.7), CFrame.new(0, arm.Size.Y * 0.5, 0), Color3.fromRGB(110, 110, 115), Enum.Material.Slate, BALL)
+                end
+            end
+            if head then
+                local s = head.Size
+                local fire = Color3.fromRGB(255, 140, 30)
+                addPart(head, "Part", Vector3.new(s.X * 0.22, s.Y * 0.18, 0.1), CFrame.new(s.X * 0.2, s.Y * 0.05, -s.Z * 0.5), fire)
+                addPart(head, "Part", Vector3.new(s.X * 0.22, s.Y * 0.18, 0.1), CFrame.new(-s.X * 0.2, s.Y * 0.05, -s.Z * 0.5), fire)
+            end
+        elseif name == "Custom RGB" then
+            for _, p in ipairs(parts) do
+                paint(p, Color3.new(1, 0, 0), Enum.Material.Neon, 0)
+                rgbParts[#rgbParts + 1] = p
+            end
+        end
+    end
+
+    function New.setModel(name)
+        clearModel()
+        CFG.Model.Name = name
+        applyModel(name)
+    end
+
+    track(LocalPlayer.CharacterAdded:Connect(function()
+        orig, added, rgbParts = {}, {}, {} -- the old character is gone with its parts
+        task.delay(0.8, function()
+            if not unloaded and CFG.Model.Name ~= "Default" then
+                pcall(applyModel, CFG.Model.Name)
+            end
+        end)
+    end))
+
+    -- ------------------------------------------------------------ main loop
+    track(RunService.Heartbeat:Connect(safe("New", function(dt)
+        local _, hum, root = getLive(LocalPlayer)
+
+        if fireBtn then
+            fireBtn.Visible = isTouch and State.Rapid
+            upBtn.Visible = isTouch and State.Fly
+            downBtn.Visible = isTouch and State.Fly
+        end
+
+        if State.Wallbang then
+            wallTimer = wallTimer - dt
+            if wallTimer <= 0 then
+                wallTimer = 0.25
+                refreshWall()
+            end
+        end
+
+        if State.Fly and root and hum then
+            local cam = Workspace.CurrentCamera
+            local md = hum.MoveDirection
+            local speed = CFG.Fly.Speed
+            local move = Vector3.zero
+            if md.Magnitude > 0 then
+                move = md * speed
+                if cam then
+                    local look = cam.CFrame.LookVector
+                    local flat = Vector3.new(look.X, 0, look.Z)
+                    if flat.Magnitude > 0.05 then
+                        local tilt = math.clamp(look.Y / flat.Magnitude, -2, 2)
+                        move = move + Vector3.new(0, md:Dot(flat.Unit) * tilt * speed, 0)
+                    end
+                end
+            end
+            local up = upHeld or (not isTouch and UserInputService:IsKeyDown(Enum.KeyCode.Space))
+            local down = downHeld or (not isTouch and UserInputService:IsKeyDown(Enum.KeyCode.LeftControl))
+            if up then move = move + Vector3.new(0, speed, 0) end
+            if down then move = move - Vector3.new(0, speed, 0) end
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = root.CFrame + move * dt
+        end
+
+        if State.Rapid and (fireHeld or (not isTouch and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1))) then
+            fireAcc = fireAcc + dt
+            local iv = 1 / math.max(CFG.Rapid.Rate, 1)
+            local n = 0
+            while fireAcc >= iv and n < 3 do
+                fireAcc = fireAcc - iv
+                n = n + 1
+                activate()
+            end
+            if fireAcc > iv then fireAcc = 0 end
+        else
+            fireAcc = 0
+        end
+
+        local mass = State.Masskill
+        if (mass or State.Telekill) and root then
+            local list = enemies()
+            if #list > 0 then
+                if not killStart then killStart = root.CFrame end
+                local pick
+                if mass then
+                    switchAcc = switchAcc + dt
+                    if switchAcc >= CFG.Kill.Switch then
+                        switchAcc = 0
+                        massIdx = massIdx + 1
+                    end
+                    pick = list[(massIdx % #list) + 1]
+                else
+                    local best = math.huge
+                    for _, e in ipairs(list) do
+                        local d = (e.root.Position - root.Position).Magnitude
+                        if d < best then best, pick = d, e end
+                    end
+                end
+                local tr = pick.root
+                local behind = (tr.CFrame * CFrame.new(0, 0, CFG.Kill.Distance)).Position
+                root.CFrame = CFrame.lookAt(behind, Vector3.new(tr.Position.X, behind.Y, tr.Position.Z))
+                root.AssemblyLinearVelocity = Vector3.zero
+                killAcc = killAcc + dt
+                if killAcc >= 1 / math.max(CFG.Kill.Rate, 1) then
+                    killAcc = 0
+                    activate()
+                end
+            end
+        elseif killStart then
+            if root then root.CFrame = killStart end
+            killStart = nil
+        end
+
+        if #rgbParts > 0 then
+            rgbT = rgbT + dt * 0.5
+            for i, p in ipairs(rgbParts) do
+                if p.Parent then
+                    p.Color = Color3.fromHSV((rgbT + i * 0.07) % 1, 1, 1)
+                end
+            end
+        end
+    end)))
+
+    function New.cleanup()
+        clearModel()
+        if killStart then
+            local _, _, root = getLive(LocalPlayer)
+            if root then root.CFrame = killStart end
+            killStart = nil
+        end
+        if controls then
+            controls:Destroy()
+            controls = nil
+        end
+    end
+    New.MODELS = MODELS
 end
 
 local refreshMenu = function() end -- replaced once the menu exists
@@ -2554,6 +2985,20 @@ local COLORS = {
     accent2 = Color3.fromRGB(80, 170, 255),
     danger = Color3.fromRGB(200, 70, 80),
 }
+local THEMES = {
+    Purple = { 130, 100, 255, 80, 170, 255 },
+    Blue = { 60, 140, 255, 90, 220, 255 },
+    Red = { 235, 70, 90, 255, 140, 90 },
+    Green = { 60, 200, 120, 120, 230, 90 },
+    Pink = { 255, 90, 190, 190, 120, 255 },
+}
+do
+    local t = THEMES[genv.AeroTheme]
+    if t then
+        COLORS.accent = Color3.fromRGB(t[1], t[2], t[3])
+        COLORS.accent2 = Color3.fromRGB(t[4], t[5], t[6])
+    end
+end
 local ROW = 38
 
 local function rounded(obj, radius)
@@ -3093,6 +3538,18 @@ local function buildMenu()
     addCycle("Circle color", CIRCLE_NAMES, function() return CFG.Circle.Color end, function(v) CFG.Circle.Color = v end)
     addStepper("Circle thickness", 1, 6, 1, function() return CFG.Circle.Thickness end, function(v) CFG.Circle.Thickness = v end)
     addToggle("Center dot", function() return CFG.Circle.Dot end, function(v) CFG.Circle.Dot = v end)
+    addHeader("Fast fire and wallbang")
+    addToggle("Rapid fire (hold FIRE / mouse)", function() return State.Rapid end, stateToggle("Rapid"))
+    addStepper("Shots per second", 1, 60, 1, function() return CFG.Rapid.Rate end, function(v) CFG.Rapid.Rate = v end)
+    addToggle("Wallbang (shoot through walls)", function() return State.Wallbang end, stateToggle("Wallbang"))
+    addNote("Rapid fire re-activates your tool; wallbang makes your ray checks ignore walls. Both only work if the game trusts the client's hit check.")
+    addHeader("Telekill / Masskill")
+    addToggle("Telekill (nearest enemy)", function() return State.Telekill end, stateToggle("Telekill"))
+    addToggle("Masskill (cycle all enemies)", function() return State.Masskill end, stateToggle("Masskill"))
+    addStepper("Distance behind (studs)", 1, 10, 1, function() return CFG.Kill.Distance end, function(v) CFG.Kill.Distance = v end)
+    addStepper("Attacks per second", 1, 30, 1, function() return CFG.Kill.Rate end, function(v) CFG.Kill.Rate = v end)
+    addStepper("Switch target (s)", 0.05, 1, 0.05, function() return CFG.Kill.Switch end, function(v) CFG.Kill.Switch = v end)
+    addNote("Teleports you behind the target and activates the equipped tool. Turn it off to return to where you started.")
     addHeader("Aim assist (more)")
     addToggle("Include NPCs", function() return CFG.Aim.NPCs end, function(v) CFG.Aim.NPCs = v end)
     addToggle("Team check", function() return CFG.Aim.TeamCheck end, function(v) CFG.Aim.TeamCheck = v end)
@@ -3135,6 +3592,9 @@ local function buildMenu()
     addToggle("Speed", function() return State.Speed end, stateToggle("Speed"))
     addCycle("Speed mode", { "WalkSpeed", "CFrame" }, function() return CFG.Move.Mode end, function(v) CFG.Move.Mode = v end)
     addStepper("Speed value", 20, 350, 10, function() return CFG.Move.Value end, function(v) CFG.Move.Value = v end)
+    addHeader("Fly")
+    addToggle("Fly (UP / DOWN buttons)", function() return State.Fly end, stateToggle("Fly"))
+    addStepper("Fly speed", 10, 300, 10, function() return CFG.Fly.Speed end, function(v) CFG.Fly.Speed = v end)
     addHeader("Jumping and air")
     addToggle("Bunny hop", function() return State.Bhop end, stateToggle("Bhop"))
     addToggle("Air jump", function() return State.AirJump end, stateToggle("AirJump"))
@@ -3154,6 +3614,7 @@ local function buildMenu()
     addNote("Sets the hold time of prompts on your side (seen in the 6-SEVEN stocker job: 'Grab a box'). Re-approach the prompt after changing it. Works only if the server does not enforce the timer.")
     addHeader("Anti-aim")
     addToggle("Anti-aim", function() return State.AntiAim end, stateToggle("AntiAim"))
+    addToggle("Visible spin (camera stays put)", function() return CFG.AntiAim.Visible end, function(v) CFG.AntiAim.Visible = v end)
     addCycle("Mode", { "Spin", "Tornado", "Hybrid", "Desync", "Lay", "Jitter", "Random", "Backward", "Sideways" },
         function() return CFG.AntiAim.Mode end, function(v) CFG.AntiAim.Mode = v end)
     addStepper("Desync range (studs)", 1, 10, 1, function() return CFG.AntiAim.DesyncRange end, function(v) CFG.AntiAim.DesyncRange = v end)
@@ -3189,6 +3650,11 @@ local function buildMenu()
     addStepper("Max items shown", 5, 80, 5, function() return CFG.Items.Max end, function(v) CFG.Items.Max = v end)
     addToggle("No explosion (visual)", function() return State.NoExplosion end, stateToggle("NoExplosion"))
     addToggle("No ads (AdGui)", function() return State.NoAds end, stateToggle("NoAds"))
+    addHeader("Character model (local)")
+    addCycle("Model", New.MODELS, function() return CFG.Model.Name end, function(v) New.setModel(v) end)
+    addNote("Only you see the model. Custom RGB = a body that cycles through every colour.")
+    addCycle("Menu theme (on reload)", { "Purple", "Blue", "Red", "Green", "Pink" },
+        function() return genv.AeroTheme or "Purple" end, function(v) genv.AeroTheme = v end)
     addHeader("Skin changer (local)")
     addToggle("Skin", function() return State.Skin end, stateToggle("Skin"))
     addCycle("Color", { "Red", "Blue", "Gold", "Purple", "Green", "White", "Rainbow" },
@@ -3309,6 +3775,7 @@ Unload = function()
     restoreNoClip()
     restoreVisuals()
     Extras.restoreExtras()
+    New.cleanup()
     if fovOrig and Workspace.CurrentCamera then
         Workspace.CurrentCamera.FieldOfView = fovOrig
     end
