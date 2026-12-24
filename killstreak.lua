@@ -37,7 +37,7 @@
       * CFG.ExpectedGameId is unset (nil); the script prints game.GameId / PlaceId.
 ]]
 
-local VERSION = "1.8.0"
+local VERSION = "1.8.1"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -1971,7 +1971,8 @@ end
 -- Tool values: edits numeric attributes / NumberValues of the tool you hold whose name
 -- says ammo (-> 999) or cooldown / delay / reload / spread / recoil / sway / kick (-> 0).
 local toolCache = {} -- [tool] = list of { inst, attr, kind, orig }
-local AMMO_WORDS = { "ammo", "clip", "magazine" }
+local AMMO_WORDS = { "ammo", "clip", "magazine", "bullet", "rounds", "reserve" }
+local toolCacheTime = setmetatable({}, { __mode = "k" })
 local ZERO_WORDS = { "cooldown", "delay", "reload", "spread", "recoil", "sway", "kick" }
 
 local function classifyValue(name)
@@ -2015,9 +2016,24 @@ local function applyToolMods()
     local tool = char and char:FindFirstChildOfClass("Tool")
     if not tool then return end
     local list = toolCache[tool]
+    local now = os.clock()
     if not list then
         list = toolEntries(tool)
         toolCache[tool] = list
+        toolCacheTime[tool] = now
+    elseif now - (toolCacheTime[tool] or 0) > 2 then
+        -- values the game adds later: merge only entries we have not seen (keeps true originals)
+        toolCacheTime[tool] = now
+        local seen = {}
+        for _, e in ipairs(list) do
+            seen[e.inst] = seen[e.inst] or {}
+            seen[e.inst][e.attr or ""] = true
+        end
+        for _, e in ipairs(toolEntries(tool)) do
+            if not (seen[e.inst] and seen[e.inst][e.attr or ""]) then
+                list[#list + 1] = e
+            end
+        end
     end
     for _, e in ipairs(list) do
         if e.inst.Parent then
@@ -2126,6 +2142,7 @@ end)))
 Extras.restoreJump, Extras.restoreGravity = restoreJump, restoreGravity
 Extras.setNoExplosion, Extras.setNoAds = setNoExplosion, setNoAds
 Extras.restoreToolMods, Extras.scanToolValues = restoreToolMods, scanToolValues
+Extras.applyToolMods = applyToolMods
 Extras.restoreExtras = restoreExtras
 end
 
@@ -2159,6 +2176,9 @@ do
     local function activate()
         local tool = equippedTool()
         if tool then
+            if State.ToolMods then
+                pcall(Extras.applyToolMods)
+            end
             pcall(function() tool:Activate() end)
         end
     end
@@ -2246,7 +2266,7 @@ do
     end
 
     -- ---------------------------------------------------------------- models
-    local MODELS = { "Default", "Anime-style", "Robot", "Ghost", "Golem", "Custom RGB" }
+    local MODELS = { "Default", "Anime-style", "Robot", "Ghost", "Golem", "Mummy", "King", "Custom RGB" }
     local orig, added, rgbParts = {}, {}, {}
 
     local function paint(part, color, material, transp)
@@ -2384,6 +2404,52 @@ do
                 local fire = Color3.fromRGB(255, 140, 30)
                 addPart(head, "Part", Vector3.new(s.X * 0.22, s.Y * 0.18, 0.1), CFrame.new(s.X * 0.2, s.Y * 0.05, -s.Z * 0.5), fire)
                 addPart(head, "Part", Vector3.new(s.X * 0.22, s.Y * 0.18, 0.1), CFrame.new(-s.X * 0.2, s.Y * 0.05, -s.Z * 0.5), fire)
+            end
+        elseif name == "Mummy" then
+            hideAccessories(char)
+            local wrap, dark = Color3.fromRGB(205, 180, 130), Color3.fromRGB(165, 135, 90)
+            for _, p in ipairs(parts) do
+                paint(p, wrap, Enum.Material.Fabric, 0)
+                local sz = p.Size
+                addPart(p, "Part", Vector3.new(sz.X * 1.04, 0.16, sz.Z * 1.04), CFrame.new(0, sz.Y * 0.2, 0) * CFrame.Angles(0, 0, math.rad(8)), dark, Enum.Material.Fabric)
+                addPart(p, "Part", Vector3.new(sz.X * 1.04, 0.16, sz.Z * 1.04), CFrame.new(0, -sz.Y * 0.2, 0) * CFrame.Angles(0, 0, math.rad(-8)), dark, Enum.Material.Fabric)
+            end
+            if head then
+                local s2 = head.Size
+                addPart(head, "Part", Vector3.new(s2.X * 0.7, s2.Y * 0.12, 0.1), CFrame.new(0, s2.Y * 0.1, -s2.Z * 0.5), Color3.fromRGB(20, 15, 10), Enum.Material.SmoothPlastic)
+            end
+        elseif name == "King" then
+            hideAccessories(char)
+            local skin = Color3.fromRGB(234, 184, 146)
+            local red, white, gold = Color3.fromRGB(190, 40, 40), Color3.fromRGB(235, 235, 235), Color3.fromRGB(255, 200, 50)
+            for _, p in ipairs(parts) do
+                local n = p.Name
+                local c = red
+                if p == head or string.find(n, "Hand", 1, true) then
+                    c = skin
+                elseif string.find(n, "Foot", 1, true) then
+                    c = Color3.fromRGB(20, 20, 24)
+                elseif string.find(n, "Leg", 1, true) then
+                    c = white
+                end
+                paint(p, c, (c == white or c == red) and Enum.Material.Fabric or Enum.Material.SmoothPlastic, 0)
+            end
+            if head then
+                local s2 = head.Size
+                addPart(head, "Part", Vector3.new(s2.X * 1.05, s2.Y * 0.35, s2.Z * 1.05), CFrame.new(0, s2.Y * 0.6, 0), gold, Enum.Material.Metal)
+                for _, dx in ipairs({ -0.38, 0, 0.38 }) do
+                    addPart(head, "Part", Vector3.new(s2.X * 0.18, s2.Y * 0.4, s2.X * 0.18), CFrame.new(s2.X * dx, s2.Y * 0.95, 0), gold, Enum.Material.Metal)
+                end
+                addPart(head, "Part", Vector3.new(s2.X * 0.2, s2.X * 0.2, s2.X * 0.2), CFrame.new(0, s2.Y * 0.6, -s2.Z * 0.52), Color3.fromRGB(200, 20, 40), nil, BALL)
+            end
+            if torso then
+                local t = torso.Size
+                addPart(torso, "Part", Vector3.new(t.X * 1.05, 0.35, t.Z * 1.05), CFrame.new(0, t.Y * 0.1, 0) * CFrame.Angles(0, 0, math.rad(35)), Color3.fromRGB(30, 60, 170), Enum.Material.Fabric)
+                addPart(torso, "Part", Vector3.new(t.X * 1.05, 0.3, t.Z * 1.05), CFrame.new(0, -t.Y * 0.35, 0), gold, Enum.Material.Metal)
+                addPart(torso, "Part", Vector3.new(t.X * 1.3, t.Y * 2.1, 0.2), CFrame.new(0, -t.Y * 0.4, t.Z * 0.5 + 0.12), white, Enum.Material.Fabric)
+                for _, sp in ipairs({ { -0.4, 0.2 }, { 0.3, -0.2 }, { 0, -0.7 }, { -0.35, -0.9 }, { 0.4, -0.8 } }) do
+                    addPart(torso, "Part", Vector3.new(0.18, 0.28, 0.05), CFrame.new(t.X * sp[1], t.Y * sp[2], t.Z * 0.5 + 0.25), Color3.fromRGB(15, 15, 15), Enum.Material.SmoothPlastic)
+                end
             end
         elseif name == "Custom RGB" then
             for _, p in ipairs(parts) do
