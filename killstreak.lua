@@ -37,7 +37,7 @@
       * CFG.ExpectedGameId is unset (nil); the script prints game.GameId / PlaceId.
 ]]
 
-local VERSION = "1.9.0"
+local VERSION = "2.0.0"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -92,6 +92,9 @@ local CFG = {
         VisibleColor = Color3.fromRGB(70, 255, 140),
         Rainbow = false,       -- RGB cycling colour for everything ESP draws
         Tracers = false,       -- line from the bottom centre of the screen to each target
+        Skeleton = true,       -- bone lines + head ring (R15 and R6 rigs)
+        FillAlpha = 0.72,      -- Chams fill transparency; 1 = outline only (glow look)
+        Preset = "Custom",     -- Glow / Box / Skeleton / All sets the flags above in one tap
     },
 
     Aim = {
@@ -134,6 +137,9 @@ local CFG = {
         MouseHit = false,      -- redirect Mouse.Hit / Mouse.Target (old-style guns); installs an __index hook
         Wide = true,           -- Bullet 360: any visible enemy in any direction, the camera and circle do not matter
         WideVisible = true,    -- 360 only picks targets you have line of sight to (from your head)
+        Sticky = true,         -- keep the current target while it stays valid instead of flipping between enemies
+        HitPart = "Aim",       -- Aim (the Part setting), Head, Body or Random (changes every shot)
+        Marker = true,         -- ring + name on the current silent target
         PauseAim = true,       -- while Silent is on the camera aim stays still: only the bullets are redirected
     },
 
@@ -555,6 +561,23 @@ local function addCorners(frame, list)
     end
 end
 
+local BONES = {
+    R15 = { { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+        { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+        { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+        { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+        { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" } },
+    R6 = { { "Head", "Torso" }, { "Torso", "Left Arm" }, { "Torso", "Right Arm" }, { "Torso", "Left Leg" }, { "Torso", "Right Leg" } },
+}
+
+local function drawLine(f, from, to, thickness)
+    local d = to - from
+    f.Position = UDim2.fromOffset((from.X + to.X) / 2, (from.Y + to.Y) / 2)
+    f.Size = UDim2.fromOffset(d.Magnitude, thickness)
+    f.Rotation = math.deg(math.atan2(d.Y, d.X))
+    f.Visible = true
+end
+
 local function createEntry(key, char, root, name)
     local isPlayer = key:IsA("Player")
     local color = isPlayer and CFG.ESP.Color or Color3.fromRGB(255, 210, 60)
@@ -564,7 +587,7 @@ local function createEntry(key, char, root, name)
         local h = Instance.new("Highlight")
         h.Adornee = char
         h.FillColor = color
-        h.FillTransparency = 0.72
+        h.FillTransparency = CFG.ESP.FillAlpha or 0.72
         h.OutlineColor = color:Lerp(Color3.new(1, 1, 1), 0.4)
         h.OutlineTransparency = 0
         h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
@@ -666,6 +689,31 @@ local function createEntry(key, char, root, name)
         e.fills[#e.fills + 1] = t
     end
 
+    if CFG.ESP.Skeleton then
+        e.bones = {}
+        local list = char:FindFirstChild("UpperTorso") and BONES.R15 or BONES.R6
+        for _, pair in ipairs(list) do
+            local f = Instance.new("Frame")
+            f.AnchorPoint = Vector2.new(0.5, 0.5)
+            f.BorderSizePixel = 0
+            f.BackgroundColor3 = color
+            f.Size = UDim2.fromOffset(0, 2)
+            f.Visible = false
+            f.Parent = getOverlay()
+            e.bones[#e.bones + 1] = { pair[1], pair[2], f }
+            e.fills[#e.fills + 1] = f
+        end
+        local ring = Instance.new("Frame") -- head ring
+        ring.AnchorPoint = Vector2.new(0.5, 0.5)
+        ring.BackgroundTransparency = 1
+        ring.Size = UDim2.fromOffset(0, 0)
+        ring.Visible = false
+        ring.Parent = getOverlay()
+        roundObj(ring, 1000)
+        e.strokes[#e.strokes + 1] = makeStroke(ring, color, 2)
+        e.ring = ring
+    end
+
     return e
 end
 
@@ -674,6 +722,10 @@ local function destroyEntry(e)
     if e.boxGui then e.boxGui:Destroy() end
     if e.labelGui then e.labelGui:Destroy() end
     if e.tracer then e.tracer:Destroy() end
+    if e.bones then
+        for _, b in ipairs(e.bones) do b[3]:Destroy() end
+    end
+    if e.ring then e.ring:Destroy() end
 end
 
 local function paintEntry(e, color)
@@ -769,6 +821,34 @@ local function showEntry(key, char, hum, root, cam, name)
             e.tracer.Visible = true
         else
             e.tracer.Visible = false
+        end
+    end
+    if e.bones then
+        for _, b in ipairs(e.bones) do
+            local pa, pb = char:FindFirstChild(b[1]), char:FindFirstChild(b[2])
+            if pa and pb then
+                local a, c = cam:WorldToViewportPoint(pa.Position), cam:WorldToViewportPoint(pb.Position)
+                if a.Z > 0 and c.Z > 0 then
+                    drawLine(b[3], Vector2.new(a.X, a.Y), Vector2.new(c.X, c.Y), 2)
+                else
+                    b[3].Visible = false
+                end
+            else
+                b[3].Visible = false
+            end
+        end
+        local head = char:FindFirstChild("Head")
+        if head then
+            local c = cam:WorldToViewportPoint(head.Position)
+            local t = cam:WorldToViewportPoint(head.Position + cam.CFrame.UpVector * (head.Size.Y * 0.5))
+            if c.Z > 0 then
+                local r = math.max(math.abs(t.Y - c.Y), 3)
+                e.ring.Position = UDim2.fromOffset(c.X, c.Y)
+                e.ring.Size = UDim2.fromOffset(r * 2, r * 2)
+                e.ring.Visible = true
+            else
+                e.ring.Visible = false
+            end
         end
     end
     return true
@@ -936,7 +1016,34 @@ end
 -- Silent aim: hooks workspace:Raycast / FindPartOnRay* and, on request, logs remotes.
 -- The hook is installed once per executor session; reloads just swap H.impl.
 -- ============================================================================
-local silentTarget -- { part, pos } for the current frame, or nil
+local silentTarget -- { part, pos, char, vel } for the current frame, or nil
+local stickyTarget
+
+local function mkTarget(part, pos)
+    return { part = part, pos = pos, char = part.Parent, vel = part.AssemblyLinearVelocity }
+end
+
+-- Point the shot is bent to: the selected part, or Head / Body / a random one of the two.
+local function silentPos()
+    local t = silentTarget
+    local mode = CFG.Silent.HitPart
+    if mode ~= "Aim" and t.char and t.char.Parent then
+        local head = t.char:FindFirstChild(CFG.Rig.Head)
+        local body = t.char:FindFirstChild(CFG.Rig.Root) or t.char.PrimaryPart
+        local pick
+        if mode == "Head" then
+            pick = head
+        elseif mode == "Body" then
+            pick = body
+        else
+            pick = (math.random(1, 2) == 1) and head or body
+        end
+        if pick then
+            return pick.Position + (t.vel or Vector3.zero) * CFG.Aim.Predict
+        end
+    end
+    return t.pos
+end
 local lastEye = Vector3.zero
 local lastRoot = Vector3.zero
 local aimBtnHeld = false
@@ -1045,7 +1152,7 @@ local function hookImpl(old, self, ...)
                 and math.random(1, 100) <= CFG.Silent.HitChance
             local wall = State.Wallbang
             if redirect or wall then
-                local target = redirect and silentTarget.pos or nil
+                local target = redirect and silentPos() or nil
                 if method == "Raycast" then
                     local origin, direction = ...
                     if typeof(origin) == "Vector3" and typeof(direction) == "Vector3"
@@ -1081,8 +1188,8 @@ local function hookImpl(old, self, ...)
             if State.Silent and CFG.Silent.ScreenRay and silentTarget
                 and math.random(1, 100) <= CFG.Silent.HitChance then
                 local ray = old(self, ...)
-                if typeof(ray) == "Ray" and (silentTarget.pos - ray.Origin).Magnitude > 0.001 then
-                    return Ray.new(ray.Origin, (silentTarget.pos - ray.Origin).Unit * ray.Direction.Magnitude)
+                if typeof(ray) == "Ray" and (silentPos() - ray.Origin).Magnitude > 0.001 then
+                    return Ray.new(ray.Origin, (silentPos() - ray.Origin).Unit * ray.Direction.Magnitude)
                 end
                 return ray
             end
@@ -1137,7 +1244,7 @@ local function indexImpl(old, self, key)
             learnBump("MouseHit")
             if wantSilent and math.random(1, 100) <= CFG.Silent.HitChance then
                 if key == "Hit" then
-                    return CFrame.new(silentTarget.pos)
+                    return CFrame.new(silentPos())
                 end
                 return silentTarget.part
             end
@@ -1386,7 +1493,7 @@ local function frameUpdate(dt)
         if wide then
             local part, pos = selectWide(cam, lastEye)
             if part then
-                silentTarget = { part = part, pos = pos }
+                silentTarget = mkTarget(part, pos)
                 locked = true
             end
         end
@@ -1395,7 +1502,7 @@ local function frameUpdate(dt)
             if part then
                 locked = true
                 if State.Silent and not wide then
-                    silentTarget = { part = part, pos = pos }
+                    silentTarget = mkTarget(part, pos)
                 end
                 if State.Aim and not pauseAim and aimHeld() and UserInputService:GetFocusedTextBox() == nil then
                     if CFG.Aim.Method == "Mouse" then
@@ -1410,6 +1517,23 @@ local function frameUpdate(dt)
                 end
             end
         end
+    end
+
+    if State.Silent and CFG.Silent.Sticky then
+        local old = stickyTarget
+        if silentTarget and old and old.char ~= silentTarget.char and old.part.Parent then
+            local oc = getLiveChar(old.char)
+            local ok = oc and (old.part.Position - lastEye).Magnitude <= CFG.Aim.MaxDistance
+            if ok and ((CFG.Silent.Wide and CFG.Silent.WideVisible) or CFG.Aim.VisibleCheck) then
+                ok = isVisible(lastEye, old.part, oc)
+            end
+            if ok then
+                silentTarget = mkTarget(old.part, old.part.Position + old.part.AssemblyLinearVelocity * CFG.Aim.Predict)
+            end
+        end
+        stickyTarget = silentTarget
+    else
+        stickyTarget = nil
     end
 
     if hud.circle then
@@ -2167,6 +2291,10 @@ do
     CFG.Fly = { Speed = 60 }
     CFG.Kill = { Distance = 3, Rate = 10, Switch = 0.2 }
     CFG.Model = { Name = "Default" }
+    State.HP = false
+    CFG.HP = { Value = 100 }
+    local hpHum, hpOrig
+    local mark, markLabel
     if CFG.AntiAim.Visible == nil then
         CFG.AntiAim.Visible = true
     end
@@ -2238,7 +2366,41 @@ do
         fireBtn = makeButton("FIRE", UDim2.new(1, -110, 1, -150), function(v) fireHeld = v end)
         upBtn = makeButton("UP", UDim2.new(1, -20, 1, -250), function(v) upHeld = v end)
         downBtn = makeButton("DOWN", UDim2.new(1, -20, 1, -160), function(v) downHeld = v end)
+        mark = Instance.new("Frame") -- silent target marker
+        mark.AnchorPoint = Vector2.new(0.5, 0.5)
+        mark.Size = UDim2.fromOffset(26, 26)
+        mark.BackgroundTransparency = 1
+        mark.Visible = false
+        mark.Parent = controls
+        local mc = Instance.new("UICorner")
+        mc.CornerRadius = UDim.new(1, 0)
+        mc.Parent = mark
+        local ms = Instance.new("UIStroke")
+        ms.Color = Color3.new(1, 1, 1)
+        ms.Thickness = 2
+        ms.Parent = mark
+        markLabel = Instance.new("TextLabel")
+        markLabel.AnchorPoint = Vector2.new(0.5, 1)
+        markLabel.Position = UDim2.new(0.5, 0, 0, -4)
+        markLabel.Size = UDim2.fromOffset(120, 16)
+        markLabel.BackgroundTransparency = 1
+        markLabel.Font = Enum.Font.GothamBold
+        markLabel.TextSize = 12
+        markLabel.TextColor3 = Color3.new(1, 1, 1)
+        markLabel.TextStrokeTransparency = 0.4
+        markLabel.Text = ""
+        markLabel.Parent = mark
     end)
+
+    local function restoreHP()
+        if hpHum and hpHum.Parent then
+            pcall(function()
+                hpHum.MaxHealth = hpOrig or 100
+                hpHum.Health = math.min(hpHum.Health, hpHum.MaxHealth)
+            end)
+        end
+        hpHum, hpOrig = nil, nil
+    end
 
     local function enemies()
         local list = {}
@@ -2276,7 +2438,7 @@ do
     end
 
     -- ---------------------------------------------------------------- models
-    local MODELS = { "Default", "Anime-style", "Robot", "Ghost", "Golem", "Mummy", "King", "Custom RGB" }
+    local MODELS = { "Default", "Anime-style", "Robot", "Ghost", "Golem", "Mummy", "King", "Demon", "Angel", "Custom RGB" }
     local orig, added, rgbParts = {}, {}, {}
     local rgbFx = {}
 
@@ -2384,10 +2546,32 @@ do
         return l
     end
 
+    local OUTLINE = {
+        ["Anime-style"] = Color3.fromRGB(110, 190, 255), Robot = Color3.fromRGB(0, 230, 255),
+        Ghost = Color3.fromRGB(200, 230, 255), Golem = Color3.fromRGB(255, 130, 40),
+        Mummy = Color3.fromRGB(90, 255, 130), King = Color3.fromRGB(255, 205, 60),
+        Demon = Color3.fromRGB(255, 50, 40), Angel = Color3.fromRGB(255, 235, 160),
+        ["Custom RGB"] = Color3.new(1, 0, 0),
+    }
+    local function addOutline(char, color)
+        local h = Instance.new("Highlight")
+        h.FillTransparency = 1
+        h.OutlineColor = color
+        h.OutlineTransparency = 0.1
+        h.DepthMode = Enum.HighlightDepthMode.Occluded
+        h.Parent = char
+        added[#added + 1] = h
+        return h
+    end
+
     local function decorate(name, char, head, torso)
         local hs = head and head.Size or Vector3.new(2, 1, 1)
         local ts = torso and torso.Size or Vector3.new(2, 2, 1)
         local dark = Enum.Material.SmoothPlastic
+        if OUTLINE[name] then
+            local ol = addOutline(char, OUTLINE[name])
+            if name == "Custom RGB" then rgbFx[#rgbFx + 1] = ol end
+        end
         if name == "Anime-style" then
             local blue = Color3.fromRGB(80, 170, 255)
             if head then
@@ -2494,6 +2678,44 @@ do
                 local y = string.find(hand.Name, "Hand", 1, true) and 0 or -hand.Size.Y * 0.5
                 addPart(hand, "Part", Vector3.new(0.15, 4.2, 0.15), CFrame.new(0, y, -0.7), gold, Enum.Material.Metal)
                 addPart(hand, "Part", Vector3.new(0.7, 0.7, 0.7), CFrame.new(0, y + 2.3, -0.7), Color3.fromRGB(220, 30, 60), nil, BALL)
+            end
+        elseif name == "Demon" then
+            local black, glow = Color3.fromRGB(20, 14, 16), Color3.fromRGB(255, 220, 40)
+            if head then
+                for _, sx in ipairs({ -1, 1 }) do
+                    addPart(head, "Part", Vector3.new(hs.X * 0.16, hs.Y * 0.75, hs.X * 0.16), CFrame.new(sx * hs.X * 0.3, hs.Y * 0.75, 0) * CFrame.Angles(0, 0, math.rad(-sx * 18)), black, Enum.Material.Slate)
+                    addPart(head, "Part", Vector3.new(hs.X * 0.1, hs.Y * 0.5, hs.X * 0.1), CFrame.new(sx * hs.X * 0.42, hs.Y * 1.2, 0) * CFrame.Angles(0, 0, math.rad(-sx * 32)), black, Enum.Material.Slate)
+                    addPart(head, "Part", Vector3.new(hs.X * 0.22, hs.Y * 0.07, 0.1), CFrame.new(sx * hs.X * 0.2, hs.Y * 0.08, -hs.Z * 0.52) * CFrame.Angles(0, 0, math.rad(sx * 12)), glow)
+                end
+            end
+            if torso then
+                for _, sx in ipairs({ -1, 1 }) do
+                    addPart(torso, "Part", Vector3.new(0.08, ts.Y * 1.5, ts.X * 0.95), CFrame.new(sx * ts.X * 0.95, ts.Y * 0.4, ts.Z * 0.5 + 0.5) * CFrame.Angles(0, math.rad(sx * 35), 0), Color3.fromRGB(95, 14, 20), dark)
+                    addPart(torso, "Part", Vector3.new(0.12, ts.Y * 1.7, 0.12), CFrame.new(sx * ts.X * 0.7, ts.Y * 0.45, ts.Z * 0.5 + 0.35) * CFrame.Angles(0, 0, math.rad(-sx * 14)), black, dark)
+                    addPart(torso, "Part", Vector3.new(0.12, ts.Y * 1.2, 0.12), CFrame.new(sx * ts.X * 1.2, ts.Y * 0.2, ts.Z * 0.5 + 0.7) * CFrame.Angles(0, 0, math.rad(-sx * 32)), black, dark)
+                end
+                for i = 1, 3 do -- tail
+                    addPart(torso, "Part", Vector3.new(0.22, 0.22, 1.0), CFrame.new(0, -ts.Y * 0.5 - i * 0.2, ts.Z * 0.5 + i * 0.7) * CFrame.Angles(math.rad(-10 * i), 0, 0), black, dark)
+                end
+                addPart(torso, "Part", Vector3.new(0.45, 0.45, 0.45), CFrame.new(0, -ts.Y * 0.5 - 0.9, ts.Z * 0.5 + 3.0), Color3.fromRGB(255, 70, 40), nil, BALL)
+                addFx(torso, Color3.fromRGB(255, 90, 30), 8)
+                addGlow(torso, Color3.fromRGB(255, 60, 30), 1.8, 14)
+            end
+        elseif name == "Angel" then
+            local gold, feather = Color3.fromRGB(255, 215, 90), Color3.fromRGB(245, 248, 255)
+            if head then
+                addPart(head, "Part", Vector3.new(0.12, hs.X * 1.5, hs.X * 1.5), CFrame.new(0, hs.Y * 1.1, 0) * CFrame.Angles(0, 0, math.rad(90)), gold, Enum.Material.Neon, Enum.PartType.Cylinder)
+            end
+            if torso then
+                for _, sx in ipairs({ -1, 1 }) do
+                    for i = 0, 3 do
+                        local len = 3.4 - i * 0.55
+                        addPart(torso, "Part", Vector3.new(0.1, len, 0.75), CFrame.new(sx * (ts.X * 0.5 + 0.5 + i * 0.4), ts.Y * 0.35 - i * 0.3, ts.Z * 0.5 + 0.4) * CFrame.Angles(0, 0, math.rad(-sx * (28 + i * 11))), feather, dark)
+                    end
+                end
+                addPart(torso, "Part", Vector3.new(ts.X * 1.05, 0.3, ts.Z * 1.05), CFrame.new(0, -ts.Y * 0.3, 0), gold, Enum.Material.Metal)
+                addFx(torso, Color3.fromRGB(255, 235, 170), 8)
+                addGlow(torso, Color3.fromRGB(255, 235, 170), 1.8, 14)
             end
         elseif name == "Custom RGB" then
             if torso then
@@ -2607,6 +2829,16 @@ do
                     addPart(torso, "Part", Vector3.new(0.18, 0.28, 0.05), CFrame.new(t.X * sp[1], t.Y * sp[2], t.Z * 0.5 + 0.25), Color3.fromRGB(15, 15, 15), Enum.Material.SmoothPlastic)
                 end
             end
+        elseif name == "Demon" then
+            hideAccessories(char)
+            for _, p in ipairs(parts) do
+                paint(p, (p == head) and Color3.fromRGB(165, 30, 35) or Color3.fromRGB(120, 18, 24), Enum.Material.SmoothPlastic, 0)
+            end
+        elseif name == "Angel" then
+            hideAccessories(char)
+            for _, p in ipairs(parts) do
+                paint(p, (p == head) and Color3.fromRGB(240, 205, 175) or Color3.fromRGB(246, 246, 252), Enum.Material.SmoothPlastic, 0)
+            end
         elseif name == "Custom RGB" then
             for _, p in ipairs(parts) do
                 paint(p, Color3.new(1, 0, 0), Enum.Material.Neon, 0)
@@ -2639,6 +2871,38 @@ do
             fireBtn.Visible = isTouch and State.Rapid
             upBtn.Visible = isTouch and State.Fly
             downBtn.Visible = isTouch and State.Fly
+        end
+
+        if State.HP and hum then
+            if hpHum ~= hum then
+                restoreHP()
+                hpHum, hpOrig = hum, hum.MaxHealth
+            end
+            local v = CFG.HP.Value
+            if hum.MaxHealth ~= v then hum.MaxHealth = v end
+            if hum.Health ~= v then hum.Health = v end
+        elseif hpHum then
+            restoreHP()
+        end
+
+        if mark then
+            local t = silentTarget
+            local cam = Workspace.CurrentCamera
+            if t and cam and State.Silent and CFG.Silent.Marker then
+                local sp = cam:WorldToViewportPoint(t.pos)
+                if sp.Z > 0 then
+                    mark.Position = UDim2.fromOffset(sp.X, sp.Y)
+                    markLabel.Text = t.char and t.char.Name or ""
+                    local c = Color3.fromHSV((os.clock() * 0.4) % 1, 0.7, 1)
+                    mark.UIStroke.Color = c
+                    markLabel.TextColor3 = c
+                    mark.Visible = true
+                else
+                    mark.Visible = false
+                end
+            else
+                mark.Visible = false
+            end
         end
 
         if State.Wallbang then
@@ -2727,7 +2991,13 @@ do
             local fxCol = Color3.fromHSV(rgbT % 1, 1, 1)
             for _, o in ipairs(rgbFx) do
                 if o.Parent then
-                    if o:IsA("PointLight") then o.Color = fxCol else o.Color = ColorSequence.new(fxCol) end
+                    if o:IsA("PointLight") then
+                        o.Color = fxCol
+                    elseif o:IsA("Highlight") then
+                        o.OutlineColor = fxCol
+                    else
+                        o.Color = ColorSequence.new(fxCol)
+                    end
                 end
             end
             for i, p in ipairs(rgbParts) do
@@ -2740,6 +3010,7 @@ do
 
     function New.cleanup()
         clearModel()
+        restoreHP()
         if killStart then
             local _, _, root = getLive(LocalPlayer)
             if root then root.CFrame = killStart end
@@ -3220,9 +3491,10 @@ local THEMES = {
     Red = { 235, 70, 90, 255, 140, 90 },
     Green = { 60, 200, 120, 120, 230, 90 },
     Pink = { 255, 90, 190, 190, 120, 255 },
+    Crimson = { 235, 60, 75, 255, 130, 100 },
 }
 do
-    local t = THEMES[genv.AeroTheme]
+    local t = THEMES[genv.AeroTheme or "Crimson"]
     if t then
         COLORS.accent = Color3.fromRGB(t[1], t[2], t[3])
         COLORS.accent2 = Color3.fromRGB(t[4], t[5], t[6])
@@ -3340,7 +3612,7 @@ local function buildMenu()
     window.Visible = CFG.Start.Menu
     window.Parent = gui
     rounded(window, 14)
-    gradient(window, Color3.fromRGB(28, 22, 46), Color3.fromRGB(12, 12, 18), 90)
+    gradient(window, COLORS.accent:Lerp(Color3.new(0, 0, 0), 0.86), Color3.fromRGB(11, 11, 15), 90)
     local ws = makeStroke(window, Color3.new(1, 1, 1), 1.5) -- coloured by the gradient below
     ws.Transparency = 0.25
     hud.seqNormal = ColorSequence.new(COLORS.accent, COLORS.accent2)
@@ -3432,7 +3704,7 @@ local function buildMenu()
     -- Tabs.
     local tabNames = { "ESP", "Aim", "Move", "Visual", "Misc" }
     local tabBar = Instance.new("Frame")
-    tabBar.Position = UDim2.fromOffset(8, 48)
+    tabBar.Position = UDim2.new(0, 8, 1, -40)
     tabBar.Size = UDim2.new(1, -16, 0, 32)
     tabBar.BackgroundTransparency = 1
     tabBar.Parent = window
@@ -3473,8 +3745,8 @@ local function buildMenu()
         track(b.MouseButton1Click:Connect(function() selectTab(name) end))
 
         local page = Instance.new("ScrollingFrame")
-        page.Position = UDim2.fromOffset(0, 86)
-        page.Size = UDim2.new(1, 0, 1, -114)
+        page.Position = UDim2.fromOffset(0, 54)
+        page.Size = UDim2.new(1, 0, 1, -122)
         page.BackgroundTransparency = 1
         page.BorderSizePixel = 0
         page.ScrollBarThickness = 4
@@ -3505,7 +3777,7 @@ local function buildMenu()
 
     local footer = newLabel(window, "", 12, COLORS.sub, Enum.Font.GothamBold, Enum.TextXAlignment.Center)
     footer.RichText = true
-    footer.Position = UDim2.new(0, 8, 1, -26)
+    footer.Position = UDim2.new(0, 8, 1, -64)
     footer.Size = UDim2.new(1, -16, 0, 22)
     refreshers[#refreshers + 1] = function()
         local function chip(label, on)
@@ -3735,9 +4007,25 @@ local function buildMenu()
             if State[name] ~= v then toggle(name) end
         end
     end
+    local function applyEspPreset(p)
+        local E = CFG.ESP
+        E.Preset = p
+        if p == "Glow" then
+            E.Chams, E.Box, E.Skeleton, E.FillAlpha = true, false, false, 1
+        elseif p == "Box" then
+            E.Chams, E.Box, E.Skeleton, E.Style, E.FillAlpha = false, true, false, "Box", 0.72
+        elseif p == "Skeleton" then
+            E.Chams, E.Box, E.Skeleton = false, false, true
+        elseif p == "All" then
+            E.Chams, E.Box, E.Skeleton, E.Style, E.FillAlpha = true, true, true, "Corners", 0.72
+        end
+        flushESP()
+        refreshMenu()
+    end
     local function espFlag(name)
         return function(v)
             CFG.ESP[name] = v
+            CFG.ESP.Preset = "Custom"
             flushESP()
         end
     end
@@ -3746,7 +4034,15 @@ local function buildMenu()
     use("ESP")
     addHeader("Wallhack")
     addToggle("ESP", function() return State.ESP end, stateToggle("ESP"))
+    addCycle("ESP look", { "Custom", "Glow", "Box", "Skeleton", "All" }, function() return CFG.ESP.Preset end, applyEspPreset)
+    addNote("Glow = neon outline of the body, Box = framed card with health bar, Skeleton = bones + head ring (also for NPC / TD mobs), All = everything.")
     addToggle("Chams", function() return CFG.ESP.Chams end, espFlag("Chams"))
+    addToggle("Chams outline only (glow)", function() return CFG.ESP.FillAlpha >= 1 end, function(v)
+        CFG.ESP.FillAlpha = v and 1 or 0.72
+        CFG.ESP.Preset = "Custom"
+        flushESP()
+    end)
+    addToggle("Skeleton", function() return CFG.ESP.Skeleton end, espFlag("Skeleton"))
     addToggle("Box + health bar", function() return CFG.ESP.Box end, espFlag("Box"))
     addToggle("Name", function() return CFG.ESP.Name end, espFlag("Name"))
     addToggle("Health text", function() return CFG.ESP.Health end, espFlag("Health"))
@@ -3815,6 +4111,9 @@ local function buildMenu()
     addToggle("Silent aim", function() return State.Silent end, stateToggle("Silent"))
     addToggle("Bullet 360 (any direction)", function() return CFG.Silent.Wide end, function(v) CFG.Silent.Wide = v end)
     addToggle("360: need line of sight", function() return CFG.Silent.WideVisible end, function(v) CFG.Silent.WideVisible = v end)
+    addToggle("Sticky target (no flipping)", function() return CFG.Silent.Sticky end, function(v) CFG.Silent.Sticky = v end)
+    addCycle("Hit part", { "Aim", "Head", "Body", "Random" }, function() return CFG.Silent.HitPart end, function(v) CFG.Silent.HitPart = v end)
+    addToggle("Target marker (ring + name)", function() return CFG.Silent.Marker end, function(v) CFG.Silent.Marker = v end)
     addToggle("Silent pauses camera aim", function() return CFG.Silent.PauseAim end, function(v) CFG.Silent.PauseAim = v end)
     addNote("Bullet 360 picks a visible enemy around you, wherever the camera points. With it off, Silent uses the circle. Silent aim needs the right hook channel: run 'Learn shots' once per game.")
     addStepper("Hit chance (%)", 0, 100, 5, function() return CFG.Silent.HitChance end, function(v) CFG.Silent.HitChance = v end)
@@ -3842,6 +4141,10 @@ local function buildMenu()
     addHeader("Fly")
     addToggle("Fly (UP / DOWN buttons)", function() return State.Fly end, stateToggle("Fly"))
     addStepper("Fly speed", 10, 300, 10, function() return CFG.Fly.Speed end, function(v) CFG.Fly.Speed = v end)
+    addHeader("Health (local)")
+    addToggle("Set my health", function() return State.HP end, stateToggle("HP"))
+    addCycle("Health value", { 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 7500, 10000 }, function() return CFG.HP.Value end, function(v) CFG.HP.Value = v end)
+    addNote("Changes the health number your own client shows (1 to 10000). The server keeps the real health: damage and death still follow the server.")
     addHeader("Jumping and air")
     addToggle("Bunny hop", function() return State.Bhop end, stateToggle("Bhop"))
     addToggle("Air jump", function() return State.AirJump end, stateToggle("AirJump"))
@@ -3900,8 +4203,8 @@ local function buildMenu()
     addHeader("Character model (local)")
     addCycle("Model", New.MODELS, function() return CFG.Model.Name end, function(v) New.setModel(v) end)
     addNote("Only you see the model. Custom RGB = a body that cycles through every colour.")
-    addCycle("Menu theme (on reload)", { "Purple", "Blue", "Red", "Green", "Pink" },
-        function() return genv.AeroTheme or "Purple" end, function(v) genv.AeroTheme = v end)
+    addCycle("Menu theme (on reload)", { "Crimson", "Purple", "Blue", "Red", "Green", "Pink" },
+        function() return genv.AeroTheme or "Crimson" end, function(v) genv.AeroTheme = v end)
     addHeader("Skin changer (local)")
     addToggle("Skin", function() return State.Skin end, stateToggle("Skin"))
     addCycle("Color", { "Red", "Blue", "Gold", "Purple", "Green", "White", "Rainbow" },
