@@ -37,7 +37,7 @@
       * CFG.ExpectedGameId is unset (nil); the script prints game.GameId / PlaceId.
 ]]
 
-local VERSION = "2.0.0"
+local VERSION = "2.0.1"
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -272,7 +272,7 @@ end
 
 -- Callbacks run inside pcall so one failing feature cannot kill the others; the
 -- first error of each feature is printed once to the console.
-local function toast(text)
+local function toast(text, color)
     pcall(function()
         local parent = guiRoot.Parent
         local old = parent:FindFirstChild("AeroKSToast")
@@ -288,7 +288,7 @@ local function toast(text)
         l.Position = UDim2.new(0.5, 0, 0, 70)
         l.Size = UDim2.new(0.8, 0, 0, 0)
         l.AutomaticSize = Enum.AutomaticSize.Y
-        l.BackgroundColor3 = Color3.fromRGB(150, 40, 50)
+        l.BackgroundColor3 = color or Color3.fromRGB(150, 40, 50)
         l.BackgroundTransparency = 0.12
         l.TextColor3 = Color3.new(1, 1, 1)
         l.Font = Enum.Font.GothamBold
@@ -2285,7 +2285,7 @@ end
 -- Wrapped in a do-block (Luau allows 200 locals per scope); exported through `New`.
 -- ============================================================================
 local New = {}
-do
+local okNew, errNew = pcall(function()
     State.Rapid, State.Fly, State.Wallbang, State.Telekill, State.Masskill = false, false, false, false, false
     CFG.Rapid = { Rate = 12 }
     CFG.Fly = { Speed = 60 }
@@ -3022,7 +3022,14 @@ do
         end
     end
     New.MODELS = MODELS
+end)
+if not okNew then
+    warn("[Aero] v1.8 extras failed to start: " .. tostring(errNew))
+    toast("[Aero] extras failed: " .. string.sub(tostring(errNew), 1, 160))
 end
+New.MODELS = New.MODELS or { "Default" }
+New.setModel = New.setModel or function() end
+New.cleanup = New.cleanup or function() end
 
 local refreshMenu = function() end -- replaced once the menu exists
 
@@ -4260,6 +4267,7 @@ do
         menuGui = result
     else
         warn("[Aero] menu failed to build: " .. tostring(result) .. " (hotkeys still work)")
+        toast("[Aero] menu failed: " .. string.sub(tostring(result), 1, 160))
     end
 end
 
@@ -4347,5 +4355,8 @@ Unload = function()
 end
 
 genv.AeroKillstreak = { Version = VERSION, Unload = Unload, Config = CFG, State = State }
+if okNew and menuGui then -- a failure toast stays visible instead of being replaced
+    toast("[Aero] v" .. VERSION .. " loaded - tap the AERO button", Color3.fromRGB(40, 130, 80))
+end
 print("[Aero] v" .. VERSION .. " loaded. Tap the AERO button for the menu."
     .. (isTouch and "" or " PC: RightShift menu, F1 ESP, F2 aim, F3 anti-aim, F4 silent, F6 speed, F7 third person, Delete unload."))
